@@ -61,14 +61,25 @@ fnmusic-zeekr-car/
 ├── README.md
 ├── LICENSE                       # MIT
 ├── docs/
+│   ├── INSTALL_ZEEKR.md                 # ZEELoad 侧载安装 + 实车验收清单
 │   ├── ZEEKR_MEDIA_CENTER_PROTOCOL.md   # 从样本 APK 提取的握手协议（含证据）
-│   ├── FNOS_MUSIC_API.md                # 飞牛音乐 API 与鉴权事实清单
+│   ├── FNOS_MUSIC_API.md                # 飞牛音乐 API 与鉴权事实清单（含本机实测）
+│   ├── RELEASE_NOTES_v1.0.1.md          # 首个可安装版本说明
 │   └── ROADMAP.md                       # 分阶段实施计划
+├── release/
+│   └── FnmusicZeekrCar-v1.0.1-release.apk
 └── android/
+    ├── gradlew / gradlew.bat
     └── app/src/main/
-        ├── AndroidManifest.xml          # 极氪握手声明模板
+        ├── AndroidManifest.xml
+        ├── java/com/cvencent/fnmusic/zeekr/car/
+        │   ├── config/ConnectionConfig.java
+        │   ├── fnos/{FnApi,Track,LrcParser}.java
+        │   ├── media/{ArtworkCache,OemArtworkProvider}.java
+        │   ├── playback/ZeekrPlaybackService.java
+        │   └── ui/{MainActivity,EventLog}.java
         └── res/xml/
-            ├── zeekr_media_config.xml   # <media-config> 模板
+            ├── zeekr_media_config.xml   # <media-config> 握手配置
             └── zeekr_artwork_paths.xml  # 封面缓存 FileProvider 路径
 ```
 
