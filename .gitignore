@@ -1,0 +1,19 @@
+# Gradle / Android
+.gradle/
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+*.iml
+.idea/
+captures/
+*.log
+
+# 签名私钥：绝不提交到公开仓库
+.signing/
+*.jks
+*.keystore
+
+# 本地临时产物
+.DS_Store
+Thumbs.db

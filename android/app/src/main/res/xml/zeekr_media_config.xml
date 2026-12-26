@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  与 applemusic-r29-listfix-1616.apk 中 res/xml/am_oem_media_support.xml 结构一致。
+  <service> 必须与 AndroidManifest.xml 中的播放服务类名完全一致。
+-->
+<media-config>
+    <service>com.cvencent.fnmusic.zeekr.car.playback.ZeekrPlaybackService</service>
+    <InFloatingSource>true</InFloatingSource>
+    <VrSemanticsCapability>CONTROL_PLAY,CONTROL_PAUSE,CONTROL_NEXT,CONTROL_PREVIOUS,CONTROL_APP_EXIT,CONTROL_COLLECT,CONTROL_CANCEL_COLLECT,CONTROL_MODE,QUERY_SONG,QUERY_ARTIST,MUSIC_REPLAY,MUSIC_FAST_FORWARD,MUSIC_FAST_REWIND,MUSIC_SET_PROGRESS,MUSIC_PLAY,MUSIC_SEARCH_SONG,MUSIC_SEARCH_ARTIST,MUSIC_SEARCH_ARTIST_SONG,MUSIC_SEARCH_ALBUM,MUSIC_SEARCH_ARTIST_ALBUM,MUSIC_PLAY_COLLECT,MUSIC_PLAY_DOWNLOAD,MUSIC_PLAY_HISTORY,MUSIC_SEARCH,MUSIC_PLAY_SEARCH</VrSemanticsCapability>
+</media-config>

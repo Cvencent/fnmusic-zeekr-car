@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- 极氪媒体中心可见性声明（来自样本 APK <queries>） -->
+    <queries>
+        <package android:name="com.zeekr.mediacenter" />
+        <package android:name="com.zeekr.sdk.mediacenter" />
+        <package android:name="com.zeekr.coreservice" />
+        <intent>
+            <action android:name="ecarx.xsf.ZEEKR_MEDIA_CENTER_SERVICE" />
+        </intent>
+    </queries>
+
+    <application
+        android:name=".App"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:resizeableActivity="true"
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="true">
+
+        <!-- 核心握手标记：极氪媒体中心据此发现本应用（与 Apple Music 样本一致） -->
+        <meta-data
+            android:name="ZeekrMediaClientSupport"
+            android:resource="@xml/zeekr_media_config" />
+
+        <!-- 车机原生播放服务：须 exported=true，支持 MediaBrowser / MediaSession / MEDIA_BUTTON -->
+        <service
+            android:name=".playback.ZeekrPlaybackService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback">
+            <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
+                <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </service>
+
+        <!-- 封面 Provider：向车机媒体中心提供本地缓存封面（带 Cookie 的远程 URL 无法直连） -->
+        <provider
+            android:name=".media.OemArtworkProvider"
+            android:authorities="${applicationId}.oem.artwork"
+            android:exported="true"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/zeekr_artwork_paths" />
+        </provider>
+
+        <!-- 车机横屏主界面 / 握手探针 -->
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:screenOrientation="sensorLandscape"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+    </application>
+</manifest>
