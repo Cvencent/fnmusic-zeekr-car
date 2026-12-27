@@ -1,0 +1,37 @@
+package com.cvencent.fnmusic.zeekr.car.playback;
+
+import android.os.Bundle;
+import android.support.v4.media.MediaDescriptionCompat;
+import android.support.v4.media.session.MediaSessionCompat.QueueItem;
+import com.cvencent.fnmusic.zeekr.car.fnos.Track;
+import java.util.*;
+
+/** Use the same title/artist rules for queue selection and the playback acknowledgement. */
+public final class RequestMatch {
+  final VoiceQuery request;
+  public final long ticket;
+  public RequestMatch(String words, Bundle extras) {
+    request = new VoiceQuery(words, extras);
+    ticket = request.ticket;
+  }
+  public boolean accepts(String title, String artist, String album) {
+    Track song = new Track();
+    song.title = title;
+    song.artist = artist;
+    song.album = album;
+    return !request.matches(Collections.singletonList(song)).isEmpty();
+  }
+  public QueueItem best(List<QueueItem> queue) {
+    ArrayList<Track> tracks = new ArrayList<>();
+    for (QueueItem item : queue) {
+      MediaDescriptionCompat d = item.getDescription();
+      Track t = new Track();
+      t.title = Objects.toString(d.getTitle(), "");
+      t.artist = Objects.toString(d.getSubtitle(), "");
+      t.album = Objects.toString(d.getDescription(), "");
+      tracks.add(t);
+    }
+    List<Track> hits = request.matches(tracks);
+    return hits.isEmpty() ? null : queue.get(tracks.indexOf(hits.get(0)));
+  }
+}

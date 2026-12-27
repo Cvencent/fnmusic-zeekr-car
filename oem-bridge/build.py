@@ -83,6 +83,7 @@ def main():
     ap.add_argument("--out", required=True, help="Output signed APK")
     ap.add_argument("--apktool", default=os.environ.get("APKTOOL_JAR"))
     ap.add_argument("--work", default=str(Path("D:/tmp/oemtools/build")))
+    ap.add_argument('--checks', action='store_true', help='Also build a separate instrumentation APK for an emulator')
     args = ap.parse_args()
 
     official = Path(args.apk).resolve()
@@ -97,13 +98,13 @@ def main():
 
     if not apktool.is_file():
         raise SystemExit("Set APKTOOL_JAR to apktool.jar")
+    if hashlib.sha256(official.read_bytes()).hexdigest() != '784366596a73919a7867a9ed67f3f1ca862bf5e76da8c30558489894a805a838':
+        raise SystemExit('This adapter requires FN Music 1.1.3 build 113016 (verified input).')
+    if out == official:
+        raise SystemExit('Choose a separate output path')
+    import tempfile
     work.mkdir(parents=True, exist_ok=True)
-    for sub in ("classes", "dexout"):
-        target = work / sub
-        if target.is_dir():
-            for item in target.rglob("*"):
-                if item.is_file():
-                    item.unlink()
+    work = Path(tempfile.mkdtemp(prefix='car-', dir=work))
 
     # 1. Compile the self-contained bridge dex (support-v4 compat classes are supplied by the host APK).
     classes = work / "classes"
@@ -118,6 +119,8 @@ def main():
             z.extract("classes.jar", folder)
         jars.append(folder / "classes.jar")
     sources = sorted(str(p) for p in (ROOT / "src").rglob("*.java"))
+    shared = REPO / 'android/app/src/main/java/com/cvencent/fnmusic/zeekr/car'
+    sources.extend(str(shared / name) for name in ('fnos/LrcParser.java', 'fnos/Track.java', 'playback/VoiceQuery.java'))
     classpath = os.pathsep.join([str(sdk / "platforms/android-35/android.jar")] + [str(j) for j in jars])
     run(["javac", "--release", "8", "-encoding", "UTF-8", "-cp", classpath, "-d", classes] + sources)
     run([bt / "d8.bat", "--min-api", "24", "--output", dexout]
@@ -128,6 +131,11 @@ def main():
     decoded = work / "app"
     run(["java", "-jar", apktool, "d", "-f", "-o", decoded, official])
 
+    # Draw Android controls while the Flutter surface is warming up on cold start.
+    delegate = decoded / 'smali_classes2/io/flutter/embedding/android/FlutterActivityAndFragmentDelegate.smali'
+    patch(delegate, '    invoke-direct {p0, p1}, Lio/flutter/embedding/android/FlutterActivityAndFragmentDelegate;->delayFirstAndroidViewDraw(Lio/flutter/embedding/android/FlutterView;)V', '    nop    # draw the native pane immediately')
+    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113017')
+    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.1.0')
     app_smali = decoded / "smali_classes2/com/trim/music/App.smali"
     patch(
         app_smali,
@@ -152,8 +160,30 @@ def main():
         "    invoke-static {p0}, Lcom/cvencent/fnmusic/zeekr/oem/OemBridge;->onAudioService(Ljava/lang/Object;)V",
     )
 
+    destroy = '.method public onDestroy()V\n    .locals 4'
+    patch(audio_smali, destroy, destroy + '\n    invoke-static {p0}, Lcom/cvencent/fnmusic/zeekr/oem/OemBridge;->release(Ljava/lang/Object;)V')
     manifest = decoded / "AndroidManifest.xml"
     text = manifest.read_text(encoding="utf-8")
+    for screen in ('SplashActivity', 'MainActivity'):
+        activity = app_smali.with_name(screen + '.smali')
+        # Both Android hosts request portrait at runtime, including via the Flutter plugin.
+        body = activity.read_text(encoding='utf-8')
+        if '.method public setRequestedOrientation(I)V' in body:
+            raise SystemExit('Unexpected orientation implementation')
+        body += '''
+.method public setRequestedOrientation(I)V
+    .locals 0
+    const/4 p1, 0x6
+    invoke-super {p0, p1}, Landroid/app/Activity;->setRequestedOrientation(I)V
+    return-void
+.end method
+'''
+        activity.write_text(body, encoding='utf-8')
+        name = 'android:name="com.trim.music.' + screen + '"'
+        text = text.replace(name, name + ' android:screenOrientation="sensorLandscape"', 1)
+    text = text.replace('<queries>', '<queries>\n        <package android:name="com.zeekr.mediacenter"/>', 1)
+    text = text.replace('</application>', '<activity android:exported="false" android:screenOrientation="sensorLandscape" android:theme="@android:style/Theme.Translucent.NoTitleBar" android:name="com.cvencent.fnmusic.zeekr.oem.Picker"/>\n    </application>', 1)
+    shutil.copyfile(ROOT / 'assets/road.png', decoded / 'assets/zeekr-road.png')
     meta = '<meta-data android:name="ZeekrMediaClientSupport" android:resource="@xml/zeekr_media_config" />'
     if meta not in text:
         idx = text.index("<application ")
@@ -186,6 +216,27 @@ def main():
     aligned = work / "aligned.apk"
     run([bt / "zipalign.exe", "-f", "-p", "4", unsigned, aligned])
 
+    sign(bt, props, aligned, out)
+    if args.checks:
+        build_checks(work, sdk, bt, props, classpath, classes)
+
+
+def build_checks(work, sdk, bt, props, classpath, classes):
+        checks = work / 'checks'
+        checks.mkdir(exist_ok=True)
+        test_classes = checks / 'classes'
+        test_classes.mkdir(exist_ok=True)
+        android = sdk / 'platforms/android-35/android.jar'
+        run(['javac', '--release', '8', '-encoding', 'UTF-8', '-cp', classpath + os.pathsep + str(classes), '-d', test_classes, ROOT / 'checks/DriveChecks.java'])
+        run([bt / 'd8.bat', '--min-api', '26', '--output', checks] + sorted(str(p) for p in test_classes.rglob('*.class')))
+        test = checks / 'test.apk'
+        run([bt / 'aapt2.exe', 'link', '-I', android, '--manifest', ROOT / 'checks/AndroidManifest.xml', '-o', test])
+        with zipfile.ZipFile(test, 'a') as z:
+            z.write(checks / 'classes.dex', 'classes.dex')
+        sign(bt, props, test, work / 'checks.apk')
+
+
+def sign(bt, props, aligned, out):
     kv = {}
     for line in props.read_text(encoding="utf-8").splitlines():
         if "=" in line and not line.strip().startswith("#"):

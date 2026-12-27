@@ -8,7 +8,11 @@ public final class EventLog {
 
   private EventLog() {}
 
-  public static void log(String tag, String message) {
+  private static final java.util.ArrayDeque<String> lines = new java.util.ArrayDeque<>();
+  static synchronized String recent() { return android.text.TextUtils.join("\n", lines); }
+  public static synchronized void log(String tag, String message) {
+    if (lines.size() >= 12) lines.removeFirst();
+    lines.addLast(tag + "   " + message);
     Log.i(TAG, tag + " " + message);
   }
 }

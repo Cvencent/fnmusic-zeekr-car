@@ -24,7 +24,10 @@ public final class CarMediaLink implements AutoCloseable {
   private static final int[] VOICE = {
     33554433, 33554434, 33554436, 33554440, 67108865, 67108866, 67108868, 67108872
   };
-  private long nextVoice, pendingVoice;
+  public interface Search { void request(String query, Bundle fields); }
+  public Search search;
+  private long nextVoice;
+  private volatile long pendingVoice;
   private Link pendingOwner;
   public static final String REQUEST = "fn.voice.request";
 
@@ -747,7 +750,9 @@ public final class CarMediaLink implements AutoCloseable {
             String query = term;
             main.post(
                 () -> {
-                  if (current()) controls.playFromSearch(query, argsBundle);
+                  if (!current() || pendingVoice != id) return;
+                  if (search != null) search.request(query, argsBundle);
+                  else controls.playFromSearch(query, argsBundle);
                 });
             worker.postDelayed(() -> finishSearch(id, "暂未确认播放，请查看飞牛音乐"), 18000);
             return;

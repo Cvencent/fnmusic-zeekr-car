@@ -16,6 +16,8 @@ captures/
 
 # 签名安装包通过 GitHub Releases 分发
 release/*.apk
+release/*.png
+oem-bridge/__pycache__/
 *.apk.idsig
 
 # 本地临时产物
