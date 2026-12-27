@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<media-config>
+    <service>com.ryanheise.audioservice.AudioService</service>
+    <InFloatingSource>true</InFloatingSource>
+    <VrSemanticsCapability>CONTROL_PLAY,CONTROL_PAUSE,CONTROL_NEXT,CONTROL_PREVIOUS,MUSIC_REPLAY,MUSIC_SET_PROGRESS,MUSIC_PLAY,MUSIC_SEARCH_SONG,MUSIC_SEARCH_ARTIST,MUSIC_PLAY_COLLECT,MUSIC_PLAY_HISTORY,MUSIC_SEARCH,MUSIC_PLAY_SEARCH</VrSemanticsCapability>
+</media-config>
