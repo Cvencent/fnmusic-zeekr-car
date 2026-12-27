@@ -22,13 +22,17 @@ final class Deck extends FrameLayout {
   final Activity host;
   final OemBridge b;
   final float scale;
-  final ImageView sky, cover;
+  final ImageView sky, backdrop;
+  final AlbumSleeve cover;
   final View shade;
   final FrameLayout body;
   final LinearLayout header, controls, player, intro, footer;
   final TextView title, artist, start, end, mode, expand, hero, hint, source;
   final Transport play;
   final TextView[] tabs = new TextView[3];
+  final LinearLayout captions;
+  final TextView previous, current, importFile;
+  boolean showingLive;
   final SeekBar seek;
   final ListView list;
   final Rows rows = new Rows();
@@ -76,6 +80,7 @@ final class Deck extends FrameLayout {
         post(() -> sky.setImageBitmap(bitmap));
       } catch (IOException ignored) {}
     });
+    backdrop=new ImageView(a);backdrop.setScaleType(ImageView.ScaleType.CENTER_CROP);addView(backdrop,fill());
     shade = new View(a); addView(shade, fill());
     LinearLayout stack = col(); addView(stack, fill());
     header = row(); stack.addView(header, wide(64));
@@ -96,8 +101,7 @@ final class Deck extends FrameLayout {
     intro.addView(hero, new LinearLayout.LayoutParams(-1,-2));
     hint = label("在左侧选一首歌，开始播放", 18, SOFT); intro.addView(hint,wide(52));
     player = row(); body.addView(player, fill());
-    cover = new ImageView(a); cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
-    cover.setClipToOutline(true); cover.setBackground(round(0xff34272f, 18));
+    cover = new AlbumSleeve(this);
     cover.setOnClickListener(v -> toggle()); cover.setContentDescription("切换全屏播放");
     player.addView(cover, fixed(200,200));
     LinearLayout info = col(); info.setGravity(Gravity.CENTER_VERTICAL); player.addView(info, weight());
@@ -115,6 +119,12 @@ final class Deck extends FrameLayout {
       } else if (page == 2 && i < b.queue.size()) b.select(b.queue.get(i));
     });
     body.addView(list, fill());
+    captions=col();captions.setGravity(Gravity.CENTER_VERTICAL);body.addView(captions,fill());
+    previous=label("",20,SOFT);captions.addView(previous,wide(54));
+    current=label("",32,0xffff8798);current.setTypeface(Typeface.DEFAULT_BOLD);current.setSingleLine(false);current.setMaxLines(3);
+    captions.addView(current,new LinearLayout.LayoutParams(-1,-2));
+    importFile=button("实时歌词   ·   导入完整 LRC",v->Picker.open(host,false));importFile.setTextColor(SOFT);
+    captions.addView(importFile,fixed(260,52));
     footer = col(); stack.addView(footer, new LinearLayout.LayoutParams(-1,-2));
     LinearLayout time = row(); footer.addView(time, wide(48));
     start = label("0:00", 15, SOFT); end = label("0:00",15,SOFT); end.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
@@ -166,7 +176,7 @@ final class Deck extends FrameLayout {
     paneWidth = width - insetRight; paneHeight = h-insetTop-insetBottom;
     compact = paneHeight < dp(465) || paneWidth < dp(515);
     int margin = Math.min(dp(60), Math.round(paneWidth*.053f));
-    LinearLayout stack = (LinearLayout)getChildAt(2);
+    LinearLayout stack = (LinearLayout)header.getParent();
     stack.setPadding(margin, insetTop+dp(compact ? 0:12),margin+insetRight,insetBottom+dp(compact ? 0:18));
     int unit = Math.min(dp(80), (paneWidth-2*margin)/6);
     for (int i=0; i<tabs.length; i++) tabs[i].getLayoutParams().width = unit;
@@ -193,8 +203,9 @@ final class Deck extends FrameLayout {
     fit(); render();
   }
   void change(int index) {
+    if(page==index)return;
     page = index; manualScroll = 0; lastRows = null; lastLine = -2;
-    render(); body.animate().cancel(); body.setAlpha(.35f); body.animate().alpha(1).setDuration(190).start();
+    render();
   }
   void render() {
     boolean ready = !b.title.isEmpty();
@@ -206,26 +217,34 @@ final class Deck extends FrameLayout {
       tabs[i].setSelected(i==page);
     }
     shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-      idle ? new int[]{0x99100813,0x060d0610,0x180d0610,0xe808050e} : new int[]{0xe20d0a11,0xb9190e19,0xfa0c0911}));
-    intro.setVisibility(hasRows || (ready && page==0) ? GONE : VISIBLE);
+      idle ? new int[]{0x99100813,0x060d0610,0x180d0610,0xe808050e} : b.art!=null ? new int[]{0xb5120f18,0x95120f18,0xe90c0911} : new int[]{0xe20d0a11,0xb9190e19,0xfa0c0911}));
+    showingLive=page==1 && ready && !hasRows && !b.liveLine.isEmpty();
+    captions.setVisibility(showingLive?VISIBLE:GONE);
+    intro.setVisibility(hasRows || showingLive || (ready && page==0) ? GONE : VISIBLE);
     intro.setGravity((idle ? Gravity.BOTTOM : Gravity.CENTER_VERTICAL) | Gravity.LEFT);
     intro.setPadding(0,0,0, idle ? dp(compact?12:44):0);
-    hero.setText(page==1 ? "暂无同步歌词" : page==2 ? "队列为空" : "一路好音乐");
+    hero.setText(page==1 ? (ready?"还未收到歌词":"请先播放歌曲") : page==2 ? "队列为空" : "一路好音乐");
     hint.setText(page==1 && ready ? "选择本地 LRC 歌词文件  ›" : page==2 && ready ? "飞牛尚未共享播放队列" : full ? "点右上角「分屏」返回曲库选歌" : "在左侧选一首歌，开始播放");
     hint.setTextColor(page==1 && ready ? 0xffff96a2 : SOFT);
     hint.setOnClickListener(page==1 && ready ? v -> Picker.open(host,false) : null);
     if (idle && !full) hint.setText("登录飞牛音乐，打开你的车载曲库");
-    boolean paired = full && hasRows && ready && !compact && paneWidth >= dp(860);
+    boolean paired = full && (hasRows || showingLive) && ready && !compact && paneWidth >= dp(860);
     int albumColumn = paired ? Math.round(paneWidth*.355f) : 0;
     LayoutParams rowParams = (LayoutParams)list.getLayoutParams();
     rowParams.leftMargin = albumColumn;
+    ((LayoutParams)captions.getLayoutParams()).leftMargin=albumColumn;
+    size(current,compact?20:full?34:26);size(previous,compact?15:full?22:18);
+    current.setMaxLines(compact?2:3);
+    previous.setVisibility(compact?GONE:VISIBLE);
+    importFile.setVisibility(compact && paneHeight<dp(370)?GONE:VISIBLE);
     player.setVisibility((page==0 || paired) && ready ? VISIBLE : GONE);
     player.setOrientation(paired ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
     player.setGravity(paired ? Gravity.CENTER : Gravity.CENTER_VERTICAL);
     player.getLayoutParams().width = paired ? albumColumn-dp(40) : -1;
     int edge = paired ? Math.max(dp(88), Math.min(albumColumn-dp(80), paneHeight-dp(424)))
         : Math.max(dp(64),Math.min((int)(paneWidth*.39f), (int)(paneHeight*(compact?.30f:.47f))));
-    cover.getLayoutParams().width = cover.getLayoutParams().height = edge;
+    cover.getLayoutParams().height=edge;
+    cover.getLayoutParams().width=b.art==null?edge:Math.min(Math.round(1.38f*edge),paired?albumColumn-dp(44):Math.round(.48f*paneWidth));
     View info = player.getChildAt(1);
     info.setLayoutParams(paired ? new LinearLayout.LayoutParams(-1,-2) : weight());
     info.setPadding(paired ? 0 : dp(compact?14:32),paired ? dp(12) : 0,0,0);
@@ -235,12 +254,18 @@ final class Deck extends FrameLayout {
     size(title,paired?24:compact?21:full?42:32); size(artist,compact?14:paired?16:19);
     footer.setVisibility(ready ? VISIBLE : GONE); list.setVisibility(hasRows ? VISIBLE : GONE);
     if (!currentId.equals(b.id)) { currentId = b.id; lastLine = -2; tracking = false; manualScroll = 0; }
-    if (currentArt != b.art || cover.getDrawable()==null) {
-      currentArt = b.art;
-      if (currentArt != null && !currentArt.isRecycled()) cover.setImageBitmap(currentArt);
-      else cover.setImageDrawable(host.getApplicationInfo().loadIcon(host.getPackageManager()));
+    if (currentArt != b.art || cover.jacket.getDrawable()==null) {
+      Bitmap image=b.art!=null&&!b.art.isRecycled()?b.art:null;
+      currentArt=image;cover.art(image);backdrop.setImageDrawable(null);
+      if(image!=null)b.io.execute(()->{
+        try{
+          Bitmap ambient=AlbumSleeve.ambient(image);
+          b.main.post(()->{if(b.screen==this && currentArt==image)backdrop.setImageBitmap(ambient);});
+        }catch(RuntimeException ignored){}
+      });
     }
-    title.setText(b.title); artist.setText(b.artist + (b.album.isEmpty()?"":"  ·  "+b.album));
+    syncMotion();
+    title.setText(b.title); updateCaption();
     if (ready) {
       end.setText(fmt(b.length)); seek.setEnabled(b.can(ACTION_SEEK_TO) && b.length>0);
       play.setContentDescription(b.playing()?"暂停":"继续播放");
@@ -251,6 +276,16 @@ final class Deck extends FrameLayout {
     if (hasRows && lastRows != nextRows) { lastRows = nextRows; lastLine = -2; list.setSelection(0); }
     rows.notifyDataSetChanged(); clock();
     if(cockpit!=null)cockpit.playState();
+  }
+  void updateCaption(){
+    boolean live=page==1 && !b.title.isEmpty() && b.lines.isEmpty() && !b.liveLine.isEmpty();
+    if(showingLive!=live){render();return;}
+    String credit=b.artist+(b.album.isEmpty()?"":"  ·  "+b.album);
+    String subtitle=page==0 && !b.liveLine.isEmpty()?b.liveLine:credit;
+    if(!subtitle.contentEquals(artist.getText()))artist.setText(subtitle);
+    if(!b.previousLine.contentEquals(previous.getText()))previous.setText(b.previousLine);
+    if(!b.liveLine.contentEquals(current.getText()))current.setText(b.liveLine);
+    if(cockpit!=null)cockpit.subtitle();
   }
   void clock() {
     if (b.title.isEmpty()) return;
@@ -283,7 +318,7 @@ final class Deck extends FrameLayout {
   }
   void diagnostics() {
     new AlertDialog.Builder(host,android.R.style.Theme_Material_Dialog_Alert).setTitle("飞牛音乐  ·  车机连接")
-      .setMessage(b.status+"\n\n"+(b.controls==null?"等待媒体会话":"已连接媒体会话")+"    队列 "+b.queue.size()+" 首    歌词 "+b.lines.size()+" 行\n\n"+EventLog.recent())
+      .setMessage(b.status+"\n\n"+(b.controls==null?"等待媒体会话":"已连接媒体会话")+"    队列 "+b.queue.size()+" 首    "+b.lyricsStatus()+"\n\n"+EventLog.recent())
       .setPositiveButton("完成",null).show();
   }
   final class Rows extends BaseAdapter {
@@ -306,7 +341,8 @@ final class Deck extends FrameLayout {
       v.setBackgroundColor(active && page==2 ? 0x22ffffff:0); return v;
     }
   }
-  protected void onWindowVisibilityChanged(int v){ super.onWindowVisibilityChanged(v); if (tick!=null) {removeCallbacks(tick); if(v==VISIBLE) post(tick);} }
+  void syncMotion(){if(cover!=null)cover.motion(b.playing() && currentArt!=null && (cockpit==null || !cockpit.isShown()));}
+  protected void onWindowVisibilityChanged(int v){ super.onWindowVisibilityChanged(v);syncMotion(); if (tick!=null) {removeCallbacks(tick); if(v==VISIBLE) post(tick);} }
   protected void onDetachedFromWindow(){removeCallbacks(tick);super.onDetachedFromWindow();}
   int dp(float n){return Math.round(n*scale);}
   void size(TextView v,float n){v.setTextSize(TypedValue.COMPLEX_UNIT_DIP,n);}

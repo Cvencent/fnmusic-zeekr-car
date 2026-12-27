@@ -28,7 +28,7 @@ for i, name in enumerate(['暮色公路', '海岸线', '沿海日记', '潮汐',
     album = dict(name=['沿海日记', '天际线', '归途', '夏日航线'][i % 4], guid=guid(30 + i % 4), coverId=guid(i))
     tracks.append(dict(guid=guid(i), trackGUID=guid(i), title=name, artists=[artist],
                        album=album, artist=artist['name'], albumName=album['name'], duration=180000,
-                       coverId=guid(i), isFavorite=False, hasLyric=False, path=f'/fixture/{i}.mp3',
+                       coverId=guid(i), isFavorite=False, hasLyric=i < 2, path=f'/fixture/{i}.mp3',
                        audioSpec=dict(format='mp3', duration=180000, size=2880044, bitRate=128000,
                                       sampleRate=44100, channel=2, channels=2, codec='mp3', bitDepth=16)))
 playlists = [dict(name=name, guid=guid(40+i), playlistGUID=guid(40+i), coverId=guid(i),
@@ -37,6 +37,13 @@ playlists = [dict(name=name, guid=guid(40+i), playlistGUID=guid(40+i), coverId=g
 
 
 def response(path, query):
+    if path.endswith('/lyric/list'):
+        track = parse_qs(query).get('trackGUID', [''])[0]
+        if track not in (guid(0), guid(1)):
+            return dict(list=[])
+        marker = 'A' if track == guid(0) else 'B'
+        text = '\n'.join(f'[00:{s:02d}.00]测试字幕 {marker}{s:02d}' for s in range(0, 60, 2))
+        return dict(preferred=guid(81), list=[dict(guid=guid(81), trackGUID=track, content=text, offset=0)])
     if path.endswith('/playlist/detail'):
         return next((row for row in playlists if row['guid'] in query), playlists[0])
     if path.endswith('/track/transcode'):
@@ -51,6 +58,8 @@ def response(path, query):
             rows = playlists
         elif any(s in path for s in ('/track/', '/search/track', '/play-history/', '/favorite-track/')):
             rows = tracks
+        if '/play-history/' in path:
+            rows = [tracks[0], tracks[1], tracks[0], *tracks[2:10], tracks[1], *tracks[10:]]
         q = parse_qs(query).get('q', [''])[0].lower()
         if '/search/track' in path and q != 'drive':
             rows = [t for t in tracks if q in (t['title']+t['artist']+t['albumName']).lower()]

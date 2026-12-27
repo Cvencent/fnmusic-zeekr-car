@@ -33,6 +33,26 @@ public final class OemBridge {
   private long revision;
   private Uri cover;
   private String raw = "";
+  String liveLine = "", previousLine = "";
+  private long lastPosition = -1;
+  private String artworkKey = "";
+  static String liveArtist(String title, String display, String artist, String subtitle) {
+    String prefix = title + " - ";
+    if (title.isEmpty() || !display.startsWith(prefix) || subtitle.isEmpty() || !subtitle.equals(artist)) return "";
+    String name = display.substring(prefix.length()).trim();
+    return name.equals(subtitle) || subtitle.equals(title) ? "" : name;
+  }
+  void resetLive(){liveLine=previousLine="";lastPosition=-1;}
+  void updateLine(String value){
+    if(value.isEmpty()){resetLive();return;}
+    if(!liveLine.equals(value)){
+      long now=position();previousLine=lastPosition>=0 && now>=lastPosition && now-lastPosition<18000?liveLine:"";
+      liveLine=value;lastPosition=now;
+    }
+  }
+  String lyricsStatus(){
+    return !lines.isEmpty()?"时间轴歌词 "+lines.size()+" 行":!liveLine.isEmpty()?"飞牛实时字幕":"等待飞牛发送歌词";
+  }
   String id = "", title = "", artist = "", album = "", status = "等待飞牛音乐启动播放服务";
   Bitmap art;
   long length;
@@ -136,34 +156,54 @@ public final class OemBridge {
     return m == null ? "" : Objects.toString(m.getString(key), "").trim();
   }
   void metadata(MediaMetadataCompat m) {
-    long token = ++revision;
+    String oldTitle=title, oldArtist=artist, oldAlbum=album, oldLine=liveLine;
+    long oldLength=length;
+    Bitmap oldArt=art;
+    List<LrcParser.Line> oldLines=lines;
+    String display=field(m,METADATA_KEY_DISPLAY_TITLE), sub=field(m,METADATA_KEY_DISPLAY_SUBTITLE);
     title = field(m, METADATA_KEY_TITLE);
-    if (title.isEmpty()) title = field(m, METADATA_KEY_DISPLAY_TITLE);
+    if (title.isEmpty()) title = display;
     artist = field(m, METADATA_KEY_ARTIST);
-    if (artist.isEmpty()) artist = field(m, METADATA_KEY_DISPLAY_SUBTITLE);
+    if (artist.isEmpty()) artist = sub;
+    String realArtist=liveArtist(title,display,artist,sub);
+    if(!realArtist.isEmpty())artist=realArtist;
     album = field(m, METADATA_KEY_ALBUM);
     length = m == null ? 0 : Math.max(0, m.getLong(METADATA_KEY_DURATION));
     String next = field(m, METADATA_KEY_MEDIA_ID);
     if (next.isEmpty() || next.contains("://") || next.length() > 180) next = title.isEmpty() ? "" : UUID.nameUUIDFromBytes((title + "\n" + artist + "\n" + album).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
-    if (!id.equals(next) || m == null) { setLyrics(""); clearCover(); }
+    boolean changed=!id.equals(next) || !title.equals(oldTitle) || m==null;
+    if (changed) { setLyrics(""); resetLive(); clearCover(); ++revision; }
     id = next;
-    art = null;
+    updateLine(realArtist.isEmpty()?"":sub);
+    String key=field(m,"artworkCacheKey");
+    if(key.isEmpty())key=field(m,METADATA_KEY_DISPLAY_ICON_URI);
+    boolean reuse=!changed && oldArt!=null && !oldArt.isRecycled() && !key.isEmpty() && key.equals(artworkKey);
+    artworkKey=key;
+    art = reuse?oldArt:null;
     if (m != null) {
-      for (String key : new String[]{METADATA_KEY_ALBUM_ART, METADATA_KEY_ART, METADATA_KEY_DISPLAY_ICON}) {
-        art = m.getBitmap(key);
+      if(!reuse)for (String bitmapKey : new String[]{METADATA_KEY_ALBUM_ART, METADATA_KEY_ART, METADATA_KEY_DISPLAY_ICON}) {
+        art = m.getBitmap(bitmapKey);
         if (art != null && !art.isRecycled()) break;
         art = null;
       }
-      for (String key : m.keySet()) {
-        if (!key.toLowerCase(Locale.ROOT).matches("(.*[._])?(lrc|lyrics?|lyriccontent|syncedlyrics)")) continue;
-        Object value = m.getBundle().get(key);
-        if (value instanceof String && setLyrics((String)value)) break;
+      for (String name : m.keySet()) {
+        if (!LYRIC_FIELD.matcher(name).matches()) continue;
+        Object value = m.getBundle().get(name);
+        if (value instanceof String && !((String)value).isEmpty() && (value.equals(raw) || setLyrics((String)value))) break;
       }
+    }
+    if(!changed && oldArt==art && oldLength==length && oldArtist.equals(artist) && oldAlbum.equals(album) && oldLines==lines){
+      if(screen!=null && !oldLine.equals(liveLine))screen.updateCaption();
+      return;
     }
     publish();
     Bitmap bitmap = art;
-    if (bitmap != null) io.execute(() -> writeCover(bitmap, token));
+    if (bitmap != null && (changed || bitmap!=oldArt)) {
+      long token=++revision;
+      io.execute(() -> writeCover(bitmap, token));
+    }
   }
+  static final java.util.regex.Pattern LYRIC_FIELD=java.util.regex.Pattern.compile("(?i)(.*[._])?(lrc|lyrics?|lyriccontent|syncedlyrics|fulllyrics|ohosavsessionlyric)");
   boolean setLyrics(String data) {
     if (data.length() > 65536 || data.chars().filter(c -> c == '[').limit(4097).count() > 4096) return false;
     List<LrcParser.Line> parsed = LrcParser.parse(data);

@@ -39,21 +39,51 @@ public final class DriveChecks extends Instrumentation {
   void library() throws Exception {
     expect("isolated library fixture",()->{b=OemBridge.live;return b!=null && (d=b.screen)!=null && d.cockpit!=null && d.cockpit.isShown() && d.cockpit.mode==Cockpit.HOME && lookup(d.cockpit,"暮色公路")!=null && lookup(d.cockpit,"沿海日记")!=null;});
     Cockpit c=d.cockpit;
-    shot("home22");click("曲库");expect("library",()->c.mode==Cockpit.LIB && c.goal==0 && lookup(c,"全部歌曲")!=null);shot("library22");
+    shot("home22");click("曲库");expect("library controls visible",()->c.nav[1].isSelected() && lookup(c,"全部歌曲")!=null);expect("library",()->c.mode==Cockpit.LIB && c.goal==0 && lookup(c,"全部歌曲")!=null);shot("library22");
     click("全部歌曲");expect("all songs",()->c.mode==Cockpit.TRACKS && lookup(c,"海岸线")!=null);shot("tracks22");
     click("歌单");expect("playlists",()->c.mode==Cockpit.SETS && c.goal==0 && lookup(c,"沿海自驾")!=null);shot("sets22");
     click("沿海自驾");expect("playlist detail",()->c.mode==Cockpit.DETAIL && lookup(c,"播放全部")!=null && lookup(c,"海岸线")!=null);shot("detail22");
     click("下一页  ›");expect("page forward",()->c.mode==Cockpit.DETAIL && lookup(c,"夜行列车")!=null);
     click("播放全部");expect("official playlist playback",()->b.playing() && b.title.equals("暮色公路") && b.position()>800);
-    click("搜索");expect("search keyboard",()->c.mode==Cockpit.SEARCH && c.goal==0 && c.query.isShown() && c.query.hasFocus());
+    expect("artist and live caption separated",()->b.artist.equals("旅人") && b.liveLine.startsWith("测试字幕 A") && b.liveLine.contentEquals(c.by.getText()));
+    click("搜索");expect("search box ready",()->c.nav[2].isSelected() && c.query.isShown() && c.query.hasFocus());expect("search keyboard",()->c.mode==Cockpit.SEARCH && c.goal==0 && c.query.isShown() && c.query.hasFocus());
     runOnMainSync(()->{c.query.setText("Drive");c.submit();});
     expect("host search results",()->c.isShown() && c.mode==Cockpit.SEARCH && lookup(c,"海岸线")!=null);shot("search22");
     click("海岸线");expect("search to host playback",()->b.playing() && b.title.equals("海岸线") && b.position()>1400 && c.song.getText().toString().equals(b.title));
-    runOnMainSync(()->c.bar.getChildAt(0).performClick());expect("player",()->d.full && d.getWidth()==d.root.getWidth());shot("full22");
+    runOnMainSync(()->c.bar.getChildAt(0).performClick());expect("player",()->d.full && d.getWidth()==d.root.getWidth());
+    expect("cover background and record",()->b.art!=null && d.backdrop.getDrawable()!=null && d.cover.spinning && d.cover.record.getRotation()>0);
+    shot("full22");
+    expect("track B subtitle and artist",()->b.liveLine.startsWith("测试字幕 B") && b.artist.equals("北岸乐队") && !b.previousLine.contains("字幕 A") && b.liveLine.contentEquals(d.artist.getText()));
+    runOnMainSync(()->d.tabs[1].performClick());
+    expect("live tab",()->d.showingLive && d.captions.isShown() && b.liveLine.contentEquals(d.current.getText()) && !d.intro.isShown());
+    String before=b.liveLine;
+    expect("next live caption",()->!b.liveLine.equals(before) && b.previousLine.startsWith("测试字幕 B") && b.liveLine.contentEquals(d.current.getText()));
+    shot("live221");
+    runOnMainSync(()->{d.tabs[2].performClick();d.tabs[0].performClick();d.tabs[1].performClick();});
+    expect("player tabs",()->d.page==1 && d.showingLive && d.captions.isShown());
     runOnMainSync(()->d.expand.performClick());expect("return to search",()->!d.full && c.isShown() && lookup(c,"海岸线")!=null && c.query.getText().toString().equals("Drive"));
     runOnMainSync(()->c.play.performClick());expect("pause real session",()->!b.playing());
+    runOnMainSync(()->{c.nav[0].performClick();c.nav[3].performClick();c.nav[1].performClick();});
+    expect("rapid tabs last wins",()->c.isShown() && c.mode==Cockpit.LIB && c.goal==0 && c.nav[1].isSelected());
+    runOnMainSync(()->{c.nav[3].performClick();c.postDelayed(()->c.nav[0].performClick(),90);});
+    expect("redirect in flight",()->c.isShown() && c.mode==Cockpit.HOME && c.goal==0 && c.nav[0].isSelected());
+    click("最近播放     ›");
+    expect("recent tracks",()->c.isShown() && c.mode==Cockpit.TRACKS && lookup(c,"暮色公路")!=null);
+    shot("recent221");
+    expect("one row per recent song",()->{int count=0;for(MusicSurface.Entry e:c.displayed.values())if(e.title().equals("暮色公路"))count++;return count==1;});
+    runOnMainSync(()->{b.setLyrics("[00:00]时间轴测试一\n[00:02]时间轴测试二");b.publish();c.open(1);});
+    expect("record stops when paused",()->!d.cover.spinning);
+    expect("LRC takes precedence",()->d.list.isShown() && !d.captions.isShown() && d.list.getCount()==2);
+    runOnMainSync(()->{b.setLyrics("");b.publish();});
+    expect("live resumes without LRC",()->d.showingLive && d.captions.isShown());
+    runOnMainSync(()->d.expand.performClick());click("暮色公路");
+    expect("recent row plays correct track",()->b.playing() && b.title.equals("暮色公路") && b.liveLine.startsWith("测试字幕 A"));
+    runOnMainSync(()->{c.nav[2].performClick();c.query.setText("Drive");c.submit();});
+    expect("early search submission",()->c.mode==Cockpit.SEARCH && c.goal==0 && lookup(c,"海岸线")!=null);
+    runOnMainSync(()->b.controls.pause());
   }
   void expect(String label, BooleanSupplier condition) throws Exception {
+    long started=SystemClock.elapsedRealtime();
     CountDownLatch pass = new CountDownLatch(1);
     Handler h = new Handler(Looper.getMainLooper());
     Runnable probe = new Runnable() {
@@ -65,7 +95,7 @@ public final class DriveChecks extends Instrumentation {
       if(fixture && d!=null){Cockpit c=d.cockpit;result.append("mode="+c.mode+" goal="+c.goal+" steps="+c.steps+" original="+c.manual+" focused="+c.query.hasFocus()+" shown="+c.isShown()+" hostSearch="+c.current.search()+"\n");shot("failure22");}
       throw new AssertionError(label);
     }
-    result.append(label).append(" OK\n");
+    result.append(label).append(" OK ").append(SystemClock.elapsedRealtime()-started).append(" ms\n");
   }
   int emptyLogin(android.view.accessibility.AccessibilityNodeInfo node) {
     if (node == null) return 0;
