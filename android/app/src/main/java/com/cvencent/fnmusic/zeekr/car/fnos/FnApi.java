@@ -1,263 +1,194 @@
 package com.cvencent.fnmusic.zeekr.car.fnos;
 
+import android.os.SystemClock;
 import com.cvencent.fnmusic.zeekr.car.config.ConnectionConfig;
-
-import okhttp3.HttpUrl;
-import okhttp3.MediaType;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-import okhttp3.Response;
-import okhttp3.ResponseBody;
-
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import okhttp3.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.IOException;
-import java.security.MessageDigest;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
-import java.util.concurrent.TimeUnit;
-
-/**
- * 飞牛 fnOS 音乐服务 HTTP 客户端（非官方 API，全部网络调用收敛在本文件）。
- * 所有方法均为同步阻塞调用，须在后台线程执行。
- */
+/** Synchronous API. Call from workers only. Authentication is explicit and never retried. */
 public final class FnApi {
-    public static final class FnException extends Exception {
-        public final int code;
+  private static final String API = "/music/api/v1";
+  private static final OkHttpClient HTTP =
+      new OkHttpClient.Builder()
+          .connectTimeout(6, TimeUnit.SECONDS)
+          .readTimeout(15, TimeUnit.SECONDS)
+          .callTimeout(24, TimeUnit.SECONDS)
+          .followRedirects(false)
+          .connectionPool(new ConnectionPool(2, 8, TimeUnit.SECONDS))
+          .retryOnConnectionFailure(true)
+          .build();
+  private static final OkHttpClient LOGIN =
+      HTTP.newBuilder()
+          .connectionPool(new ConnectionPool(0, 1, TimeUnit.SECONDS))
+          .retryOnConnectionFailure(false)
+          .build();
+  private static long nextLogin;
+  private final ConnectionConfig config;
 
-        public FnException(int code, String message) {
-            super(message);
-            this.code = code;
-        }
+  public FnApi(ConnectionConfig c) {
+    config = c;
+  }
+
+  public static String reason(Exception e) {
+    if (e instanceof java.net.SocketTimeoutException) return "连接超时，确认车机可以访问 NAS";
+    if (e instanceof javax.net.ssl.SSLException) return "HTTPS 证书校验失败，请检查域名和证书";
+    if (e instanceof java.net.UnknownHostException
+        || e instanceof java.net.ConnectException
+        || e instanceof java.net.NoRouteToHostException) return "连不上 NAS，检查车机网络、地址和端口";
+    if (e instanceof org.json.JSONException) return "响应不是飞牛音乐数据，请检查服务器地址";
+    if ((e instanceof IOException || e instanceof IllegalArgumentException)
+        && e.getMessage() != null
+        && e.getMessage().matches("^(?:飞牛|请|未|未知|登录|无效|认证|外网|响应).{0,100}$"))
+      return e.getMessage();
+    return "请求失败，请检查网络和服务器设置（" + e.getClass().getSimpleName() + "）";
+  }
+
+  private static JSONObject read(Request request) throws Exception {
+    OkHttpClient client = request.method().equals("GET") ? HTTP : LOGIN;
+    try (Response response = client.newCall(request).execute()) {
+      if (response.code() == 401 || response.code() == 403)
+        throw new IOException("认证失效或没有权限，请重新登录");
+      if (!response.isSuccessful() || response.body() == null)
+        throw new IOException("飞牛请求失败 HTTP " + response.code());
+      JSONObject root = new JSONObject(response.body().string());
+      int code = root.optInt("code", -1);
+      if (code != 0)
+        throw new IOException(code == 120001 ? "飞牛拒绝登录（120001），请先核对音乐账号，避免连续重试" : "飞牛返回错误 " + code);
+      JSONObject data = root.optJSONObject("data");
+      if (data == null) throw new IOException("飞牛响应缺少 data，请检查服务版本");
+      return data;
     }
+  }
 
-    private static final MediaType JSON = MediaType.parse("application/json; charset=utf-8");
-    private static final long LOGIN_BACKOFF_MS = 8000L;
-    private static long lastLoginAttemptMs = 0L;
-
-    private final ConnectionConfig config;
-    private final OkHttpClient client;
-
-    public FnApi(ConnectionConfig config) {
-        this.config = config;
-        this.client = new OkHttpClient.Builder()
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(25, TimeUnit.SECONDS)
-                .writeTimeout(10, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .build();
+  public void login(String raw, String user, String password) throws Exception {
+    String base = ConnectionConfig.normalize(raw);
+    if (user.isEmpty() || password.isEmpty()) throw new IOException("请填写音乐账号和密码");
+    synchronized (FnApi.class) {
+      long now = SystemClock.elapsedRealtime();
+      if (now < nextLogin)
+        throw new IOException("请在 " + ((nextLogin - now + 999) / 1000) + " 秒后手动重试");
+      nextLogin = now + 8000;
     }
+    JSONObject body =
+        new JSONObject()
+            .put("username", user)
+            .put("password", sha256Hex(password))
+            .put("deviceId", config.getDeviceId());
+    JSONObject data =
+        read(
+            new Request.Builder()
+                .url(base + API + "/user/password-login")
+                .post(
+                    RequestBody.create(
+                        body.toString(), MediaType.get("application/json; charset=utf-8")))
+                .build());
+    String token = data.optString("userToken", "");
+    if (token.isEmpty() || "null".equals(token)) throw new IOException("登录结果缺少会话，请检查飞牛音乐版本");
+    config.save(base, user, token);
+  }
 
-    public String baseUrl() {
-        return config.getBaseUrl();
+  public Request authenticated(String endpoint, String... args) throws IOException {
+    synchronized (ConnectionConfig.class) {
+      String token = config.getToken();
+      if (token.isEmpty()) throw new IOException("请先登录飞牛音乐");
+      HttpUrl.Builder url = HttpUrl.get(config.getBaseUrl() + API + endpoint).newBuilder();
+      for (int i = 0; i < args.length; i += 2) url.addQueryParameter(args[i], args[i + 1]);
+      return new Request.Builder()
+          .url(url.build())
+          .header("Cookie", "music-token=" + token)
+          .build();
     }
+  }
 
-    public String token() {
-        return config.getToken();
+  public List<Track> browse(String category, int page, int size) throws Exception {
+    String path, sort = null, key = null, value = null;
+    if (category.equals("favorites")) {
+      path = "/favorite-track/list";
+      sort = "favoriteAt,desc";
+    } else if (category.equals("recent")) path = "/play-history/list";
+    else if (category.equals("playlists")) path = "/playlist/list";
+    else if (category.startsWith("playlist:")) {
+      path = "/track/playlist-detail/list";
+      key = "playlistGUID";
+      value = category.substring(9);
+      sort = "trackAddedAt,desc";
+    } else if (category.startsWith("search:")) {
+      path = "/search/track";
+      key = "q";
+      value = category.substring(7).trim();
+      if (value.isEmpty()) return Collections.emptyList();
+    } else if (category.equals("all")) {
+      path = "/track/list";
+      sort = "createdAt,desc";
+    } else throw new IOException("未知曲库分类");
+    List<String> params =
+        new ArrayList<>(Arrays.asList("page", String.valueOf(page), "size", String.valueOf(size)));
+    if (sort != null) Collections.addAll(params, "sort", sort);
+    if (key != null) Collections.addAll(params, key, value);
+    JSONObject data = read(authenticated(path, params.toArray(new String[0])));
+    JSONArray rows = data.optJSONArray("list");
+    if (rows == null) {
+      if (data.has("list") && data.isNull("list")) return Collections.emptyList();
+      throw new IOException("未识别的列表格式，请检查飞牛音乐版本");
     }
+    List<Track> out = new ArrayList<>();
+    for (int i = 0; i < rows.length(); i++) {
+      JSONObject item = rows.optJSONObject(i);
+      if (item == null) continue;
+      JSONObject nested = item.optJSONObject("track");
+      Track track = Track.fromJson(nested == null ? item : nested);
+      if (track != null && !track.guid.isEmpty()) out.add(track);
+    }
+    return out;
+  }
 
-    public String streamUrl(String guid) {
-        return config.getBaseUrl() + "/music/api/v1/track/stream?guid=" + encode(guid);
+  public String lyricText(String guid) throws Exception {
+    JSONObject info = read(authenticated("/lyric/list", "trackGUID", guid));
+    JSONArray rows = info.optJSONArray("list");
+    String preferred = info.optString("preferred", ""), candidate = "";
+    int best = 0;
+    for (int i = 0; rows != null && i < rows.length(); i++) {
+      JSONObject row = rows.optJSONObject(i);
+      if (row == null) continue;
+      String text = row.optString("content", "");
+      if (text.isEmpty() || text.length() > 100000) continue;
+      int rank = LrcParser.parse(text).isEmpty() ? 1 : 3;
+      if (!preferred.isEmpty() && preferred.equals(row.optString("guid"))) rank++;
+      if (rank > best) {
+        candidate = text;
+        best = rank;
+      }
     }
+    return candidate;
+  }
 
-    public String coverUrl(String coverId) {
-        if (coverId == null || coverId.isEmpty()) return "";
-        return config.getBaseUrl() + "/music/api/v1/static/cover?coverId=" + encode(coverId) + "&size=320";
+  public byte[] coverBytes(String id) throws Exception {
+    try (Response r =
+        HTTP.newCall(authenticated("/static/cover", "coverId", id, "size", "320")).execute()) {
+      if (!r.isSuccessful()
+          || r.body() == null
+          || !r.header("Content-Type", "").startsWith("image/")) return null;
+      int limit = 4 * 1024 * 1024;
+      if (r.body().contentLength() > limit || r.body().source().request(limit + 1L)) return null;
+      return r.body().bytes();
     }
+  }
 
-    /** 登录并缓存 userToken；失败时做退避，避免触发官方 120001 前置拒绝。 */
-    public synchronized void login() throws FnException {
-        long now = System.currentTimeMillis();
-        if (now - lastLoginAttemptMs < LOGIN_BACKOFF_MS && !config.getToken().isEmpty()) {
-            return;
-        }
-        lastLoginAttemptMs = now;
-        try {
-            JSONObject body = new JSONObject();
-            body.put("username", config.getUsername());
-            body.put("password", sha256Hex(config.getPassword()));
-            body.put("deviceId", config.getDeviceId());
-            JSONObject resp = request("POST", "/user/password-login", null, body.toString(), false, false);
-            JSONObject data = resp.optJSONObject("data");
-            String userToken = data == null ? "" : data.optString("userToken", "");
-            if (userToken.isEmpty()) {
-                throw new FnException(resp.optInt("code", -1), "登录未返回 userToken");
-            }
-            config.setToken(userToken);
-        } catch (FnException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new FnException(-1, "连接 NAS 失败: " + e.getMessage());
-        }
+  public static String sha256Hex(String value) {
+    try {
+      StringBuilder hex = new StringBuilder();
+      for (byte b :
+          MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)))
+        hex.append(String.format(Locale.ROOT, "%02x", b & 255));
+      return hex.toString();
+    } catch (java.security.NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
     }
-
-    public boolean ensureLogin() {
-        if (!config.isConfigured()) return false;
-        if (!config.getToken().isEmpty()) return true;
-        try {
-            login();
-            return true;
-        } catch (FnException ignored) {
-            return false;
-        }
-    }
-
-    public List<Track> listAllTracks(int page, int size) throws Exception {
-        JSONObject params = new JSONObject().put("page", page).put("size", size).put("sort", "createdAt,desc");
-        return parseTracks(request("GET", "/track/list", params, null, true, true).optJSONObject("data"));
-    }
-
-    public List<Track> listFavorites(int page, int size) throws Exception {
-        JSONObject params = new JSONObject().put("page", page).put("size", size).put("sort", "createdAt,desc");
-        return parseTracks(request("GET", "/favorite-track/list", params, null, true, true).optJSONObject("data"));
-    }
-
-    public List<Track> listRecent(int page, int size) throws Exception {
-        JSONObject params = new JSONObject().put("page", page).put("size", size);
-        return parseTracks(request("GET", "/play-history/list", params, null, true, true).optJSONObject("data"));
-    }
-
-    public List<JSONObject> listPlaylists(int page, int size) throws Exception {
-        JSONObject params = new JSONObject().put("page", page).put("size", size);
-        JSONArray arr = request("GET", "/playlist/list", params, null, true, true)
-                .optJSONObject("data").optJSONArray("list");
-        return toObjects(arr);
-    }
-
-    public List<Track> searchTracks(String query, int page, int size) throws Exception {
-        if (query == null || query.trim().isEmpty()) return Collections.emptyList();
-        JSONObject params = new JSONObject().put("q", query.trim()).put("page", page).put("size", size);
-        return parseTracks(request("GET", "/search/track", params, null, true, true).optJSONObject("data"));
-    }
-
-    /** 歌词：取 preferred 对应 LRC，否则取第一条含时间轴的歌词。 */
-    public String lyricText(String trackGuid) throws Exception {
-        JSONObject params = new JSONObject().put("trackGUID", trackGuid);
-        JSONObject data = request("GET", "/lyric/list", params, null, true, true).optJSONObject("data");
-        if (data == null) return "";
-        JSONArray list = data.optJSONArray("list");
-        String preferred = data.optString("preferred", "");
-        String fallback = "";
-        if (list != null) {
-            for (int i = 0; i < list.length(); i++) {
-                JSONObject item = list.optJSONObject(i);
-                if (item == null) continue;
-                String content = item.optString("content", "");
-                if (content.isEmpty()) continue;
-                if (!preferred.isEmpty() && preferred.equals(item.optString("guid", ""))) {
-                    return content;
-                }
-                if (fallback.isEmpty() && (item.optBoolean("isLRC", false) || content.contains("["))) {
-                    fallback = content;
-                }
-                if (fallback.isEmpty()) fallback = content;
-            }
-        }
-        return fallback;
-    }
-
-    /** 下载封面原始字节，用于本地缓存与 OemArtworkProvider 供车机媒体中心加载。 */
-    public byte[] coverBytes(String coverId) throws Exception {
-        String u = coverUrl(coverId);
-        if (u.isEmpty()) return null;
-        Request req = new Request.Builder()
-                .url(u)
-                .header("Cookie", "music-token=" + config.getToken())
-                .build();
-        try (Response resp = client.newCall(req).execute()) {
-            if (!resp.isSuccessful()) return null;
-            ResponseBody body = resp.body();
-            return body == null ? null : body.bytes();
-        }
-    }
-
-    private JSONObject request(String method, String path, JSONObject query, String jsonBody,
-                               boolean auth, boolean retryOn401) throws Exception {
-        HttpUrl.Builder ub = HttpUrl.parse(config.getBaseUrl() + "/music/api/v1" + path).newBuilder();
-        if (query != null) {
-            java.util.Iterator<String> it = query.keys();
-            while (it.hasNext()) {
-                String key = it.next();
-                Object v = query.opt(key);
-                if (v != null && !JSONObject.NULL.equals(v)) {
-                    ub.addQueryParameter(key, String.valueOf(v));
-                }
-            }
-        }
-        Request.Builder rb = new Request.Builder().url(ub.build());
-        if (auth && !config.getToken().isEmpty()) {
-            rb.header("Cookie", "music-token=" + config.getToken());
-        }
-        if ("POST".equals(method) || jsonBody != null) {
-            rb.method("POST", RequestBody.create(jsonBody == null ? "{}" : jsonBody, JSON));
-        } else {
-            rb.get();
-        }
-        JSONObject parsed;
-        try (Response resp = client.newCall(rb.build()).execute()) {
-            if (resp.code() == 401 && retryOn401) {
-                config.setToken("");
-                login();
-                return request(method, path, query, jsonBody, auth, false);
-            }
-            ResponseBody body = resp.body();
-            String text = body == null ? "" : body.string();
-            if (text.trim().startsWith("<")) {
-                throw new FnException(resp.code(), "NAS 返回了 HTML（路径或登录态错误）");
-            }
-            parsed = new JSONObject(text);
-        } catch (FnException e) {
-            throw e;
-        }
-        int code = parsed.optInt("code", -1);
-        if (code != 0) {
-            throw new FnException(code, parsed.optString("msg", "NAS 返回错误 " + code));
-        }
-        return parsed;
-    }
-
-    private static List<Track> parseTracks(JSONObject data) {
-        List<Track> out = new ArrayList<>();
-        if (data == null) return out;
-        JSONArray arr = data.optJSONArray("list");
-        if (arr == null) return out;
-        for (int i = 0; i < arr.length(); i++) {
-            Track t = Track.fromJson(arr.optJSONObject(i));
-            if (t != null && !t.guid.isEmpty()) out.add(t);
-        }
-        return out;
-    }
-
-    private static List<JSONObject> toObjects(JSONArray arr) {
-        List<JSONObject> out = new ArrayList<>();
-        if (arr == null) return out;
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject o = arr.optJSONObject(i);
-            if (o != null) out.add(o);
-        }
-        return out;
-    }
-
-    public static String sha256Hex(String input) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(input.getBytes("UTF-8"));
-            StringBuilder sb = new StringBuilder();
-            for (byte b : digest) sb.append(String.format("%02x", b & 0xff));
-            return sb.toString();
-        } catch (Exception e) {
-            return "";
-        }
-    }
-
-    private static String encode(String s) {
-        try {
-            return java.net.URLEncoder.encode(s, "UTF-8");
-        } catch (Exception e) {
-            return s;
-        }
-    }
+  }
 }

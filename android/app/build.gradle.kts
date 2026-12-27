@@ -12,8 +12,9 @@ android {
         applicationId = "com.cvencent.fnmusic.zeekr.car"
         minSdk = 26
         targetSdk = 35
-        versionCode = 101
-        versionName = "1.0.1"
+        versionCode = 102
+        versionName = "1.0.2"
+        testInstrumentationRunner = "com.cvencent.fnmusic.zeekr.car.PlaybackChecks"
         resourceConfigurations += listOf("zh", "en")
     }
 
@@ -35,6 +36,8 @@ android {
         }
     }
 
+    // Instrument the exact release build only when explicitly requested on a local test device.
+    if (providers.gradleProperty("checkRelease").isPresent) testBuildType = "release"
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -45,10 +48,7 @@ android {
             }
         }
         debug {
-            // 与 release 使用同一签名，便于实车覆盖升级
-            if (signingConfigs.names.contains("release")) {
-                signingConfig = signingConfigs.getByName("release")
-            }
+            applicationIdSuffix = ".debug"
         }
     }
 

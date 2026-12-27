@@ -16,18 +16,23 @@
         <intent>
             <action android:name="ecarx.xsf.ZEEKR_MEDIA_CENTER_SERVICE" />
         </intent>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
     </queries>
 
     <application
         android:name=".App"
         android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/no_session_backup"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:resizeableActivity="true"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true">
 
-        <!-- 核心握手标记：极氪媒体中心据此发现本应用（与 Apple Music 样本一致） -->
+        <!-- 发现提示。运行时注册由播放服务独立完成。 -->
         <meta-data
             android:name="ZeekrMediaClientSupport"
             android:resource="@xml/zeekr_media_config" />
@@ -39,16 +44,18 @@
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <action android:name="android.media.browse.MediaBrowserService" />
-                <action android:name="androidx.media3.session.MediaSessionService" />
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
         </service>
+        <receiver android:name="androidx.media.session.MediaButtonReceiver" android:exported="true">
+            <intent-filter><action android:name="android.intent.action.MEDIA_BUTTON" /></intent-filter>
+        </receiver>
 
         <!-- 封面 Provider：向车机媒体中心提供本地缓存封面（带 Cookie 的远程 URL 无法直连） -->
         <provider
             android:name=".media.OemArtworkProvider"
             android:authorities="${applicationId}.oem.artwork"
-            android:exported="true"
+            android:exported="false"
             android:grantUriPermissions="true">
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
@@ -61,7 +68,13 @@
             android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:screenOrientation="sensorLandscape"
-            android:label="@string/app_name">
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

@@ -1,105 +1,44 @@
-# fnmusic-zeekr-car
+# 飞牛音乐 · 极氪车机
 
-**飞牛音乐 · 极氪车机原生桥接客户端（开源、干净room实现）**
+面向极氪 007 GT 的独立 Android 横屏客户端。连接自己的飞牛音乐服务，使用 Android 系统播放器解码。项目未打包官方飞牛播放器、Apple Music 或第三方音源，未获得飞牛或极氪官方认证。
 
-面向极氪 007 GT / 8295 车机（ZEEKR OS / Zeekr AI OS）的第三方飞牛音乐客户端。目标不是复刻官方闭源 APK，而是**按 `applemusic-r29-listfix` 已验证的「极氪媒体中心声明式接入协议」从零实现一个开放源码的客户端**：让车机媒体中心把它识别为原生音乐源，从而获得仪表盘/HUD 显示、方向盘按键、Eva 语音搜索、封面与悬浮歌词能力，且不依赖 ADB、不依赖 root。
+**[下载 v1.0.2 签名 APK](https://github.com/Cvencent/fnmusic-zeekr-car/releases/download/v1.0.2/FnmusicZeekrCar-v1.0.2-release.apk)** · [安装与驻车验收](docs/INSTALL_ZEEKR.md) · [版本记录](docs/RELEASE_NOTES_v1.0.2.md)
 
-## 为什么这个方案成立
+请勿安装 v1.0.1。旧版在 Android 15 上会启动闪退。v1.0.2 修复了封面组件和广播接收器的启动问题。
 
-对 `ZeePlay-8295-0.2.42.apk` 与 `applemusic-r29-listfix-1616.apk` 的二进制解析表明，二者均由**同一签名证书** (`5be66ee16a99edb87f68b9bcce39461d`) 重打包，并注入了同一个握手标记：
+## 使用前确认
 
-```xml
-<meta-data android:name="ZeekrMediaClientSupport" android:resource="@xml/..." />
-```
+- 运行要求为 Android 8.0 及以上。应用本身无需 ADB 或 root。车机必须有厂商允许的安装入口，当前未确认 007 GT 各版固件支持安装本 APK。
+- 离线试音无需登录。播放曲库需要车机能访问飞牛音乐服务。蜂窝网络和普通手机热点通常无法直接访问家庭内网。客户端不提供 FN Connect 自动中继。
+- 仅在驻车时安装、登录和调试。不要将 NAS 管理面暴露到公网。请使用有相应权限的音乐账号以及自己有权播放的曲目。
 
-该 XML 资源遵循统一 `<media-config>` 结构，声明播放服务、悬浮音源能力与语音语义能力。**极氪媒体中心通过遍历该标记发现第三方音乐客户端**，这是「Apple Music 完美整体桥接进车机」的核心机制，而非某种私有破解。完整证据见 [docs/ZEEKR_MEDIA_CENTER_PROTOCOL.md](docs/ZEEKR_MEDIA_CENTER_PROTOCOL.md)。
+## 已验证到哪一步
 
-## 三层架构
+| 环节 | 证据和边界 |
+| --- | --- |
+| Android 播放 | Android 15 模拟器验证安装、启动、离线试音、播放进度、队列、上下曲、暂停与恢复。未验证车内扬声器。 |
+| 飞牛音乐 | 真实家庭 NAS 验证登录、会话恢复、曲库、收藏、最近播放、歌单列表和本地曲目解码。接口兼容性与服务版本相关。 |
+| 语音点播 | 通过标准 Android 请求传入歌名和歌手，或传入整句中文，核对实际曲目 ID 和播放进度。请求没有匹配时保留当前选择。 |
+| 车机接口 | 本地模拟媒体服务验证音源注册、歌词查询、语音请求与结果回传。模拟环境不能验证极氪授权和 EVA 路由。 |
+| 007 GT 实车 | 安装、原生音源选择、仪表、HUD、卡片、悬浮歌词、方向盘、导航打断与休眠唤醒均待验证。 |
 
-```
-┌───────────────────────────────────────────────────────────┐
-│  极氪车机系统  com.zeekr.mediacenter / 仪表盘 / HUD / Eva  │
-└───────────────▲──────────────────────────┬────────────────┘
-                │ ZeekrMediaClientSupport  │ MediaButton / MEDIA_PLAY_FROM_SEARCH
-                │ + <media-config>         │ + OemArtworkProvider
-┌───────────────┴──────────────────────────▼────────────────┐
-│  本应用：ZeekrBridge 层                                    │
-│  · MediaBrowserServiceCompat / Media3 MediaSessionService  │
-│  · VrSemanticsCapability 语义解析（语音搜歌/点播）          │
-│  · OemArtworkProvider 封面 Provider                        │
-│  · 悬浮歌词（InFloatingSource 或应用内悬浮层）              │
-└──────────────────────────▲────────────────────────────────┘
-                           │ /music/api/v1/*
-┌──────────────────────────┴────────────────────────────────┐
-│  飞牛 NAS：fnOS 音乐服务（内网 / FN Connect / 中继）        │
-│  · password-login（SHA-256）或 NAS 网页 OAuth 授权          │
-│  · music-token Cookie 鉴权；/track/stream、/static/cover    │
-│  · /lyric/list（LRC + 逐字）                               │
-└───────────────────────────────────────────────────────────┘
-```
+## EVA 点播流程
 
-## 功能目标与验证状态
+车机识别语音并选择目标音源，客户端接收 Android 标准点播或车机媒体回调。客户端按歌名、歌手和专辑匹配，先检查曲库首页的最多 80 首，再查询飞牛搜索。车机专用请求在播放器启动后回传播放结果。客户端不录音，暂不支持多轮候选选择。
 
-| 能力 | 实现路径 | 状态 |
-|---|---|---|
-| 接入飞牛曲库 / 歌单 / 收藏 / 搜索 | `/music/api/v1/*`，`music-token` Cookie；SHA-256 登录 + 8 秒退避 | **已实现**（本机 NAS 实测通过） |
-| 仪表盘 / HUD 显示歌名、歌手、封面 | `ZeekrMediaClientSupport` + 标准 `MediaSession` 元数据 + `OemArtworkProvider` | **已实现**，待实车验证 |
-| 方向盘物理按键切歌 / 播放暂停 | `MEDIA_BUTTON` + `MediaSession` 回调 + 音频焦点处理 | **已实现**，待实车验证 |
-| Eva 语音搜歌 / 点播 / 控制 | `<VrSemanticsCapability>` 25 项 + `onPlayFromSearch` / `onCustomAction` | **已实现**，待实车验证 |
-| 歌词与悬浮歌词 | `InFloatingSource=true` + LRC 时间轴 + 应用内歌词显示 | **已实现**，待实车验证 |
-| 实车握手探针 | `onGetRoot` / `onLoadChildren` / `onMediaButtonEvent` / `OemArtworkProvider` 全量事件日志，含调用方包名 | **已实现** |
-| 安装到车机 | ZEELoad 侧载（无需 ADB），见 [docs/INSTALL_ZEEKR.md](docs/INSTALL_ZEEKR.md) | **方案已就绪** |
+如果系统提供预装的语音识别入口，搜索框旁还会出现「语音点歌」。它需要手动点按，识别服务由系统提供，与 EVA 自动选择音源分开验证。
 
-> 完整 APK 见 [Releases](../../releases)；安装与实车验收清单见 [docs/INSTALL_ZEEKR.md](docs/INSTALL_ZEEKR.md)。
+驻车时先手动播放一首歌，再点「诊断」。`OEM` 记录媒体连接和注册，`VR` 记录语音声明及指令，`SEARCH` 记录应用收到的点播和匹配情况，`PLAY` 记录播放启动。车机只返回语音声明成功时，仍需再试一次实际点播。
 
-> **诚实边界**：声明式协议本身已从两个真实样本 APK 中提取并确认；但「极氪媒体中心是否对任意声明该标记的应用开放」以及 007 GT 上 Zeekr AI OS 7 的具体行为，**必须在实车上装一个最小验证 APK 才能确认**，本项目不能提前承诺仪表盘一定显示。
+## 开发和测试
 
-## 目录结构
+使用 JDK 17、Android SDK 35 和项目自带的 Gradle Wrapper。在 `android` 目录执行 `./gradlew :app:assembleDebug :app:lintDebug`，Windows 使用 `gradlew.bat`。调试包带 `.debug` 后缀，避免覆盖已安装的发行包。
 
-```
-fnmusic-zeekr-car/
-├── README.md
-├── LICENSE                       # MIT
-├── docs/
-│   ├── INSTALL_ZEEKR.md                 # ZEELoad 侧载安装 + 实车验收清单
-│   ├── ZEEKR_MEDIA_CENTER_PROTOCOL.md   # 从样本 APK 提取的握手协议（含证据）
-│   ├── FNOS_MUSIC_API.md                # 飞牛音乐 API 与鉴权事实清单（含本机实测）
-│   ├── RELEASE_NOTES_v1.0.1.md          # 首个可安装版本说明
-│   └── ROADMAP.md                       # 分阶段实施计划
-├── release/
-│   └── FnmusicZeekrCar-v1.0.1-release.apk
-└── android/
-    ├── gradlew / gradlew.bat
-    └── app/src/main/
-        ├── AndroidManifest.xml
-        ├── java/com/cvencent/fnmusic/zeekr/car/
-        │   ├── config/ConnectionConfig.java
-        │   ├── fnos/{FnApi,Track,LrcParser}.java
-        │   ├── media/{ArtworkCache,OemArtworkProvider}.java
-        │   ├── playback/ZeekrPlaybackService.java
-        │   └── ui/{MainActivity,EventLog}.java
-        └── res/xml/
-            ├── zeekr_media_config.xml   # <media-config> 握手配置
-            └── zeekr_artwork_paths.xml  # 封面缓存 FileProvider 路径
-```
+发行签名只在本地配置，`android/local.properties`、私钥和测试账号不能提交。构建自有签名版本可在本地属性中设置 `release.storeFile`、`release.storePassword`、`release.keyAlias` 和 `release.keyPassword`。私钥路径以 `android` 为基准。自签版本无法覆盖本仓库的发行版。
 
-## 参考项目（仅作接口与架构参考，不直接复制代码）
+在专用 Android 测试设备上，可通过 `-PcheckRelease :app:assembleRelease :app:assembleReleaseAndroidTest :app:lintRelease` 分别构建发行包、独立测试程序和检查报告。`PlaybackChecks` 默认执行离线检查。设置 `nas=true` 需要测试设备已有登录会话、曲库前两首为自有本地曲目。`requireLyrics=true` 要求至少一首歌具备可验证的时间轴。测试程序不随车机 APK 分发。
 
-- [you2me2/FeiniuCarMusic](https://github.com/you2me2/FeiniuCarMusic) — Android 4.0+ 横屏车机飞牛客户端，`MediaSession` + `RemoteControlClient` 双通道、NAS 网页 OAuth 登录、导航音频焦点、NAS 转码
-- [kuilei0926/FeiNiuMusic](https://github.com/kuilei0926/FeiNiuMusic) — Flutter 飞牛客户端，FN Connect 多链路探测、AVRCP 车载蓝牙歌词
-- [9313135/feiniu-car-music](https://github.com/9313135/feiniu-car-music) — uni-app 车机客户端，`utils/fn-api.js` 清晰列出 `/music/api/v1` 端点与 authx 签名机制
-- [iheeleme/ZeePlay](https://github.com/iheeleme/ZeePlay) — DiPlay fork，CarPlay 车机适配参考
-- [halftan/AMBridge](https://github.com/halftan/AMBridge) — AM++ 极氪侧相关研究
-
-上述仓库**均未附带开源许可证**，因此本项目采取干净室实现（clean-room）：只使用公开的接口事实与设计思路，不复制其源码。
-
-## 合规与风险
-
-- 本项目为个人自有车辆与自有 NAS 场景下的互操作研究，不是飞牛或极氪官方产品。
-- ZEELoad 作者标注为 Research Preview、仅限私下研究，请勿公开分发其工具；OTA 更新信任库后侧载可能失效。
-- 侧载第三方车机应用存在质保争议；音乐内容版权归各自权利人，仅供个人使用，请勿对外分发。
-- 切勿将 NAS 管理面或车机调试接口暴露到公网；凭据仅存储在本机加密存储中。
-
-## 下一步
-
-见 [docs/ROADMAP.md](docs/ROADMAP.md)：Phase 0 最小握手验证 APK → Phase 1 曲库与播放 → Phase 2 语音语义与悬浮歌词 → Phase 3 打包与侧载。
+- [车机适配与样本分析](docs/ZEEKR_MEDIA_CENTER_PROTOCOL.md)
+- [飞牛音乐接口与会话](docs/FNOS_MUSIC_API.md)
+- [实车待验项与未支持功能](docs/ROADMAP.md)
+- [项目许可](LICENSE)
