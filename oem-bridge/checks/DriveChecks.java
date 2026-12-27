@@ -14,7 +14,7 @@ import java.util.function.BooleanSupplier;
 import static android.support.v4.media.MediaMetadataCompat.*;
 import static android.support.v4.media.session.PlaybackStateCompat.*;
 
-/** Separate test APK only. No sign-in or real audio. Run on a test AVD with privacy onboarding completed. */
+/** Test AVD only. Default: blank login + simulated session. Opt-in local-library: isolated server with generated test tone. */
 public final class DriveChecks extends Instrumentation {
   private MediaSessionCompat session;
   private OemBridge b;
@@ -24,7 +24,35 @@ public final class DriveChecks extends Instrumentation {
   private volatile long seek = -1;
   private final StringBuilder result = new StringBuilder();
   private Bitmap art;
-  public void onCreate(Bundle args) { super.onCreate(args); start(); }
+  boolean fixture;
+  public void onCreate(Bundle args) { super.onCreate(args); fixture=args!=null && "local-library".equals(args.getString("fixture")); start(); }
+  View lookup(View v,String label){
+    if(v.getVisibility()!=View.VISIBLE)return null;
+    if(v instanceof android.widget.TextView && label.contentEquals(((android.widget.TextView)v).getText()))return v;
+    if(v instanceof ViewGroup){ViewGroup g=(ViewGroup)v;for(int i=0;i<g.getChildCount();i++){View item=lookup(g.getChildAt(i),label);if(item!=null)return item;}}
+    return null;
+  }
+  void click(String label) throws Exception {
+    expect("available "+label,()->lookup(d.cockpit,label)!=null);
+    runOnMainSync(()->{View v=lookup(d.cockpit,label);while(v!=null && !v.isClickable())v=(View)v.getParent();if(v!=null)v.performClick();});
+  }
+  void library() throws Exception {
+    expect("isolated library fixture",()->{b=OemBridge.live;return b!=null && (d=b.screen)!=null && d.cockpit!=null && d.cockpit.isShown() && d.cockpit.mode==Cockpit.HOME && lookup(d.cockpit,"暮色公路")!=null && lookup(d.cockpit,"沿海日记")!=null;});
+    Cockpit c=d.cockpit;
+    shot("home22");click("曲库");expect("library",()->c.mode==Cockpit.LIB && c.goal==0 && lookup(c,"全部歌曲")!=null);shot("library22");
+    click("全部歌曲");expect("all songs",()->c.mode==Cockpit.TRACKS && lookup(c,"海岸线")!=null);shot("tracks22");
+    click("歌单");expect("playlists",()->c.mode==Cockpit.SETS && c.goal==0 && lookup(c,"沿海自驾")!=null);shot("sets22");
+    click("沿海自驾");expect("playlist detail",()->c.mode==Cockpit.DETAIL && lookup(c,"播放全部")!=null && lookup(c,"海岸线")!=null);shot("detail22");
+    click("下一页  ›");expect("page forward",()->c.mode==Cockpit.DETAIL && lookup(c,"夜行列车")!=null);
+    click("播放全部");expect("official playlist playback",()->b.playing() && b.title.equals("暮色公路") && b.position()>800);
+    click("搜索");expect("search keyboard",()->c.mode==Cockpit.SEARCH && c.goal==0 && c.query.isShown() && c.query.hasFocus());
+    runOnMainSync(()->{c.query.setText("Drive");c.submit();});
+    expect("host search results",()->c.isShown() && c.mode==Cockpit.SEARCH && lookup(c,"海岸线")!=null);shot("search22");
+    click("海岸线");expect("search to host playback",()->b.playing() && b.title.equals("海岸线") && b.position()>1400 && c.song.getText().toString().equals(b.title));
+    runOnMainSync(()->c.bar.getChildAt(0).performClick());expect("player",()->d.full && d.getWidth()==d.root.getWidth());shot("full22");
+    runOnMainSync(()->d.expand.performClick());expect("return to search",()->!d.full && c.isShown() && lookup(c,"海岸线")!=null && c.query.getText().toString().equals("Drive"));
+    runOnMainSync(()->c.play.performClick());expect("pause real session",()->!b.playing());
+  }
   void expect(String label, BooleanSupplier condition) throws Exception {
     CountDownLatch pass = new CountDownLatch(1);
     Handler h = new Handler(Looper.getMainLooper());
@@ -33,7 +61,10 @@ public final class DriveChecks extends Instrumentation {
     };
     h.post(probe);
     boolean ok = pass.await(40, TimeUnit.SECONDS); h.removeCallbacks(probe);
-    if (!ok) throw new AssertionError(label);
+    if (!ok) {
+      if(fixture && d!=null){Cockpit c=d.cockpit;result.append("mode="+c.mode+" goal="+c.goal+" steps="+c.steps+" original="+c.manual+" focused="+c.query.hasFocus()+" shown="+c.isShown()+" hostSearch="+c.current.search()+"\n");shot("failure22");}
+      throw new AssertionError(label);
+    }
     result.append(label).append(" OK\n");
   }
   int emptyLogin(android.view.accessibility.AccessibilityNodeInfo node) {
@@ -49,7 +80,8 @@ public final class DriveChecks extends Instrumentation {
     do {
       // Playback advances every 300 ms. Wait for a composed frame, not accessibility silence.
       CountDownLatch frame = new CountDownLatch(1);
-      runOnMainSync(() -> OemBridge.live.screen.postOnAnimationDelayed(frame::countDown, 420));
+      runOnMainSync(() -> {Deck screen=OemBridge.live.screen;if(screen!=null)screen.postOnAnimationDelayed(frame::countDown, fixture ? 2100 : 420);else frame.countDown();});
+      if(OemBridge.live.screen==null)throw new AssertionError("host window closed");
       if (!frame.await(8, TimeUnit.SECONDS)) throw new AssertionError("frame timeout");
       image = getUiAutomation().takeScreenshot();
       boolean ready = Color.red(image.getPixel(image.getWidth()*3/4,image.getHeight()/2)) > 5;
@@ -86,6 +118,7 @@ public final class DriveChecks extends Instrumentation {
     try {
       Context ctx = getTargetContext();
       ctx.startActivity(new Intent().setClassName(ctx,"com.trim.music.SplashActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+      if(fixture){getUiAutomation();library();code=Activity.RESULT_OK;return;}
       // Stop if this is not the blank login screen of the test device.
       android.app.UiAutomation ui = getUiAutomation();
       long until = SystemClock.elapsedRealtime()+45000;

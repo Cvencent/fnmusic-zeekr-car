@@ -134,8 +134,8 @@ def main():
     # Draw Android controls while the Flutter surface is warming up on cold start.
     delegate = decoded / 'smali_classes2/io/flutter/embedding/android/FlutterActivityAndFragmentDelegate.smali'
     patch(delegate, '    invoke-direct {p0, p1}, Lio/flutter/embedding/android/FlutterActivityAndFragmentDelegate;->delayFirstAndroidViewDraw(Lio/flutter/embedding/android/FlutterView;)V', '    nop    # draw the native pane immediately')
-    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113017')
-    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.1.0')
+    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113018')
+    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.0')
     app_smali = decoded / "smali_classes2/com/trim/music/App.smali"
     patch(
         app_smali,

@@ -34,6 +34,7 @@ final class Deck extends FrameLayout {
   final Rows rows = new Rows();
   final View flutter;
   final FrameLayout root;
+  Cockpit cockpit;
   boolean full, tracking, compact;
   int page, lastLine = -2, insetTop, insetBottom, insetRight, paneWidth, paneHeight;
   long manualScroll;
@@ -54,6 +55,9 @@ final class Deck extends FrameLayout {
     Deck deck = new Deck(a, bridge, root);
     root.addView(deck, new LayoutParams(1, -1, Gravity.RIGHT));
     bridge.screen = deck;
+    deck.cockpit = new Cockpit(deck);
+    root.addView(deck.cockpit, deck.fill());
+    deck.cockpit.start();
     root.addOnLayoutChangeListener((v,l,t,r,d,ol,ot,or,od) -> {
       if (r-l != or-ol || d-t != od-ot) { deck.fit(); deck.render(); }
     });
@@ -156,6 +160,7 @@ final class Deck extends FrameLayout {
     }
     setVisibility(small ? GONE : VISIBLE);
     int width = full ? w : w-left;
+    if(cockpit!=null) cockpit.resize(small);
     if (small) return;
     if (getLayoutParams().width != width) setLayoutParams(new LayoutParams(width,-1,Gravity.RIGHT));
     paneWidth = width - insetRight; paneHeight = h-insetTop-insetBottom;
@@ -174,10 +179,11 @@ final class Deck extends FrameLayout {
       size((TextView)header.getChildAt(i), unit<dp(58)?13:17);
     size(hero,compact?27:Math.min(56,paneWidth/scale*.061f)); size(hint,compact?14:18);
     source.setVisibility(compact ? GONE : VISIBLE);
-    expand.setText(full ? "分屏" : "全屏");
+    expand.setText(full ? (cockpit!=null && cockpit.active ? "返回" : "分屏") : cockpit!=null && cockpit.manual ? "车机" : "全屏");
     stack.requestLayout();
   }
   void toggle() {
+    if(!full && cockpit!=null && cockpit.manual){cockpit.resumeCar();return;}
     full = !full;
     if (full) {
       android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager)host.getSystemService(Context.INPUT_METHOD_SERVICE);
@@ -208,6 +214,7 @@ final class Deck extends FrameLayout {
     hint.setText(page==1 && ready ? "选择本地 LRC 歌词文件  ›" : page==2 && ready ? "飞牛尚未共享播放队列" : full ? "点右上角「分屏」返回曲库选歌" : "在左侧选一首歌，开始播放");
     hint.setTextColor(page==1 && ready ? 0xffff96a2 : SOFT);
     hint.setOnClickListener(page==1 && ready ? v -> Picker.open(host,false) : null);
+    if (idle && !full) hint.setText("登录飞牛音乐，打开你的车载曲库");
     boolean paired = full && hasRows && ready && !compact && paneWidth >= dp(860);
     int albumColumn = paired ? Math.round(paneWidth*.355f) : 0;
     LayoutParams rowParams = (LayoutParams)list.getLayoutParams();
@@ -243,10 +250,12 @@ final class Deck extends FrameLayout {
     Object nextRows = page==1 ? b.lines : b.queue;
     if (hasRows && lastRows != nextRows) { lastRows = nextRows; lastLine = -2; list.setSelection(0); }
     rows.notifyDataSetChanged(); clock();
+    if(cockpit!=null)cockpit.playState();
   }
   void clock() {
     if (b.title.isEmpty()) return;
     long p = b.position();
+    if(cockpit!=null)cockpit.progress(p);
     if (!tracking) { start.setText(fmt(p)); seek.setProgress(b.length<=0 ? 0 : (int)(p*10000/b.length)); }
     if (page != 1 || b.lines.isEmpty()) return;
     int lo=0, hi=b.lines.size();
