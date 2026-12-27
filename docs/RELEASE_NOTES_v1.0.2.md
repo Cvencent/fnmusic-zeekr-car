@@ -2,7 +2,7 @@
 
 **请使用此版替代会闪退的 v1.0.1。** 本版为独立 Android 客户端，使用自己的飞牛音乐服务和 Android 解码器。尚未在极氪 007 GT 上完成安装及原生媒体验收。
 
-[安装与驻车验收](https://github.com/Cvencent/fnmusic-zeekr-car/blob/v1.0.2/docs/INSTALL_ZEEKR.md) · [车机接入说明](https://github.com/Cvencent/fnmusic-zeekr-car/blob/v1.0.2/docs/ZEEKR_MEDIA_CENTER_PROTOCOL.md)
+[ZEELoad 免 ADB 安装教程与驻车验收](https://github.com/Cvencent/fnmusic-zeekr-car/blob/main/docs/INSTALL_ZEEKR.md) · [车机接入说明](https://github.com/Cvencent/fnmusic-zeekr-car/blob/v1.0.2/docs/ZEEKR_MEDIA_CENTER_PROTOCOL.md)
 
 ## 安装文件
 
@@ -31,4 +31,4 @@
 
 ## 上车前须知
 
-应用运行不要求车机 ADB 或 root。能否安装取决于车辆允许的安装途径，尚未确认 007 GT 允许导入个人 APK。EVA 分发、原生音源选择、方向盘、仪表、HUD、悬浮卡片和实车导航混音均待验证。多轮候选选歌和 FN Connect 自动中继尚未支持。离开家庭 Wi-Fi 后需要车机可达的安全连接。请仅在驻车时操作。
+应用运行不要求车机 ADB 或 root。若使用 ZEELoad 侧载，车机侧不需要开发者选项、USB 调试、未知来源开关或安装证书，但成功与否取决于当前固件是否仍满足 ZEELoad 的前提，尚无 007 GT 实车成功记录；完整步骤和日志判读见[安装教程](https://github.com/Cvencent/fnmusic-zeekr-car/blob/main/docs/INSTALL_ZEEKR.md)。EVA 分发、原生音源选择、方向盘、仪表、HUD、悬浮卡片和实车导航混音均待验证。多轮候选选歌和 FN Connect 自动中继尚未支持。离开家庭 Wi-Fi 后需要车机可达的安全连接。请仅在驻车时操作。
