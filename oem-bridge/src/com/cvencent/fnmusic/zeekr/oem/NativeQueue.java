@@ -58,6 +58,14 @@ final class NativeQueue {
   }
   void schedule(){b.main.removeCallbacks(scan);b.main.postDelayed(scan,600);}
   void request(){if(dirty && !busy())schedule();}
+  // An explicit visit to Queue can use the existing rows immediately. Only
+  // refresh an incomplete snapshot after the tab has had a chance to draw.
+  boolean requestVisible(){
+    if(!dirty || busy() || b.title.isEmpty() || b.sessionQueue.size()>1)return false;
+    // start() cancels the scheduled scan only once the host is actually ready.
+    scanIfReady();
+    return dirty && !busy();
+  }
   void cancel(){b.main.removeCallbacks(scan);if(job!=null)job.abort=true;}
   void cancelSelection(){if(job!=null && job.song!=null)job.abort=true;}
   void start(int target,QueueItem song,BiConsumer<Boolean,String> reply){

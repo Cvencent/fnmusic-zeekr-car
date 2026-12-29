@@ -27,21 +27,29 @@ final class LyricWindow implements Runnable {
     wm=(WindowManager)b.ctx.getSystemService(Context.WINDOW_SERVICE);
   }
   boolean enabled(){return prefs.getBoolean("localOverlay",false);}
-  String label(){return !enabled()?"跟随车机":Settings.canDrawOverlays(b.ctx)?"独立浮窗":"待授权";}
+  boolean inPlayer(){return prefs.getBoolean("overlayInPlayer",false);}
+  String label(){return !enabled()?"跟随车机":!Settings.canDrawOverlays(b.ctx)?"待授权":inPlayer()?"分屏也显示":"独立浮窗";}
+  void disable(){
+    prefs.edit().putBoolean("localOverlay",false).putBoolean("overlayInPlayer",false).apply();
+    hide();
+  }
+  void enable(Activity host,boolean inPlayer){
+    prefs.edit().putBoolean("localOverlay",true).putBoolean("overlayInPlayer",inPlayer).apply();
+    if(!Settings.canDrawOverlays(host)){
+      try{host.startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+host.getPackageName())));}
+      catch(RuntimeException ex){b.toast("此车机没有提供浮窗授权入口，仍向系统发送歌词");}
+    }
+    run();
+  }
   void settings(Deck d){
     Activity host=d.host;
     DriveMenu menu=new DriveMenu(d,"悬浮歌词");
-    menu.note("默认向车机发送同步歌词。桌面没有歌词时，可开启独立浮窗。切到其他应用后显示，暂停时隐藏。拖动调整位置，长按关闭。");
-    menu.item("跟随车机",!enabled()?"当前":"",!enabled(),()->{prefs.edit().putBoolean("localOverlay",false).apply();hide();});
+    menu.note("默认向车机发送同步歌词。独立浮窗仅在飞牛退到后台时显示。选择“分屏也显示”后，前后台均显示。暂停时隐藏，拖动调整位置，长按关闭。");
+    menu.item("跟随车机",!enabled()?"当前":"",!enabled(),this::disable);
     boolean allowed=Settings.canDrawOverlays(host);
-    menu.item("独立浮窗",!allowed?"去授权   ›":enabled()?"当前":"",enabled() && allowed,()->{
-      prefs.edit().putBoolean("localOverlay",true).apply();
-      if(!Settings.canDrawOverlays(host)){
-        try{host.startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+host.getPackageName())));}
-        catch(RuntimeException ex){b.toast("此车机没有提供浮窗授权入口，仍向系统发送歌词");}
-      }
-      run();
-    });
+    boolean background=enabled() && !inPlayer(), both=enabled() && inPlayer();
+    menu.item("独立浮窗",!allowed?"去授权   ›":background?"当前":"",background && allowed,()->enable(host,false));
+    menu.item("分屏也显示",!allowed?"去授权   ›":both?"当前":"",both && allowed,()->enable(host,true));
     menu.item("重置位置","",false,()->{prefs.edit().remove("lyricX").remove("lyricY").apply();hide();run();});
     menu.show();
   }
@@ -56,7 +64,10 @@ final class LyricWindow implements Runnable {
     return line.text.isEmpty() || translation.isEmpty() || translation.equals(line.text)
         ? line.text : line.text+"\n"+translation;
   }
+  String liveId,liveTitle;
+  long gapDeadline;
   void hide(){
+    liveId=liveTitle=null;gapDeadline=0;
     b.main.removeCallbacks(this);
     if(view!=null){try{wm.removeViewImmediate(view);}catch(RuntimeException ignored){}view=null;}
   }
@@ -82,7 +93,7 @@ final class LyricWindow implements Runnable {
     if(Build.VERSION.SDK_INT>=26)view.setAutoSizeTextTypeUniformWithConfiguration(Math.round(16*factor*scale),Math.round(22*factor*scale),1,android.util.TypedValue.COMPLEX_UNIT_PX);
     // Use album colour only. Do not capture navigation or keep a reference to the Activity.
     updateTint(null,scale);
-    view.setOnLongClickListener(v->{prefs.edit().putBoolean("localOverlay",false).apply();hide();return true;});
+    view.setOnLongClickListener(v->{disable();return true;});
     view.setOnTouchListener(new View.OnTouchListener(){
       float x,y;int left,top;boolean drag;
       public boolean onTouch(View v,MotionEvent e){
@@ -109,10 +120,19 @@ final class LyricWindow implements Runnable {
   }
   public void run(){
     b.main.removeCallbacks(this);
-    if(foreground || !enabled() || !b.playing() || b.title.isEmpty() || !Settings.canDrawOverlays(b.ctx)){hide();return;}
+    if(!enabled() || (foreground && !inPlayer()) || !b.playing() || b.title.isEmpty() || !Settings.canDrawOverlays(b.ctx)){hide();return;}
     try{
       String line=current();
-      if(line.isEmpty())hide();else{
+      boolean live=b.lines.isEmpty();
+      if(line.isEmpty()){
+        if(live && view!=null && b.id.equals(liveId) && b.title.equals(liveTitle)){
+          // OemBridge already holds an empty live caption for 700 ms.
+          long now=android.os.SystemClock.uptimeMillis();
+          if(gapDeadline==0)gapDeadline=now+500;
+          if(now<gapDeadline){b.main.postDelayed(this,Math.min(320L,gapDeadline-now));return;}
+        }
+        hide();
+      }else{
         DisplayMetrics dm=new DisplayMetrics();wm.getDefaultDisplay().getMetrics(dm);
         if(dm.widthPixels!=lastWidth || dm.heightPixels!=lastHeight || dm.densityDpi!=lastDensity ||
             lastSize!=prefs.getInt("lyricSize",100) || lastDock!=prefs.getInt("bottomPercent",12))hide();
@@ -120,6 +140,7 @@ final class LyricWindow implements Runnable {
         Deck deck=b.screen;
         updateTint(deck!=null && deck.currentArt==b.art?deck.glass.album:null,dm.density);
         if(!line.contentEquals(view.getText()))view.setText(line);
+        liveId=live?b.id:null;liveTitle=live?b.title:null;gapDeadline=0;
       }
       b.main.postDelayed(this,320);
     }catch(RuntimeException unavailable){hide();EventLog.log("歌词","系统未允许独立浮窗");}

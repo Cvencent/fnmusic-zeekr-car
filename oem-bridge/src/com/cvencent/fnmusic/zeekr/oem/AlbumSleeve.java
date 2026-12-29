@@ -64,6 +64,91 @@ final class AlbumSleeve extends FrameLayout {
       p.setColor(0xff1d1721);c.drawCircle(0,0,.055f,p);p.setColor(0xfffbe9dd);c.drawCircle(.18f,0,.028f,p);
     }
   }
+  // Build once on the artwork worker. The player only needs to scale this texture.
+  static Bitmap stage(Bitmap src){
+    final int w=480,h=288;
+    int[] pixels=new int[w*h];
+    float[] hues=stageHues(src);
+    Bitmap out=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
+    Canvas canvas=new Canvas(out);
+    canvas.drawColor(Color.HSVToColor(new float[]{hues[0],.36f,.105f}));
+    Paint paint=new Paint();
+    // Let the spill reach the record rim, leaving the center-right lyrics in shadow.
+    spill(canvas,paint,92,132,258,207,hues[0],.57f,.39f);
+    spill(canvas,paint,153,99,132,105,hues[0],.56f,.55f);
+    spill(canvas,paint,4,184,132,108,hues[1],.60f,.40f);
+    spill(canvas,paint,394,-12,207,109,hues[2],.52f,.32f);
+    spill(canvas,paint,264,292,201,77,hues[1],.49f,.22f);
+    // Deterministic fine grain dithers the long ramps without flicker on reload.
+    out.getPixels(pixels,0,w,0,0,w,h);
+    int seed=1729;
+    for(int y=0,i=0;y<h;y++){
+      float dy=(y-134f)/157f;
+      for(int x=0;x<w;x++,i++){
+        float dx=(x-223f)/255f;
+        float shade=1f-.20f*dx*dx-.26f*dy*dy;
+        seed=seed*1664525+1013904223;
+        float grain=(seed>>>24)/64f-1.5f;
+        int c=pixels[i];
+        pixels[i]=Color.rgb((int)(Color.red(c)*shade+grain),
+            (int)(Color.green(c)*shade+grain),(int)(Color.blue(c)*shade+grain));
+      }
+    }
+    out.setPixels(pixels,0,w,0,0,w,h);
+    return out;
+  }
+  private static void spill(Canvas canvas,Paint paint,float x,float y,float rx,float ry,
+                            float hue,float saturation,float value){
+    int color=Color.HSVToColor(new float[]{hue,saturation,value});
+    paint.setShader(new RadialGradient(0,0,1,new int[]{color,(color&0xffffff)|0x80000000,color&0xffffff},
+        new float[]{0,.43f,1},Shader.TileMode.CLAMP));
+    canvas.save();canvas.translate(x,y);canvas.scale(rx,ry);
+    canvas.drawRect(-1,-1,1,1,paint);canvas.restore();
+  }
+  private static float[] stageHues(Bitmap src){
+    final int n=48,bins=24;
+    float[] hues={28f,9f,42f};
+    if(src==null || src.isRecycled())return hues;
+    Bitmap sample=Bitmap.createBitmap(n,n,Bitmap.Config.ARGB_8888);
+    Bitmap input=Build.VERSION.SDK_INT>=26 && src.getConfig()==Bitmap.Config.HARDWARE
+        ?src.copy(Bitmap.Config.ARGB_8888,false):src;
+    if(input==null)return hues;
+    new Canvas(sample).drawBitmap(input,null,new Rect(0,0,n,n),new Paint(Paint.FILTER_BITMAP_FLAG));
+    if(input!=src)input.recycle();
+    int[] colors=new int[n*n];sample.getPixels(colors,0,n,0,0,n,n);sample.recycle();
+    float[][] scores=new float[3][bins];
+    float[] hsv=new float[3];
+    float total=0;
+    for(int i=0;i<colors.length;i++){
+      int c=colors[i];Color.colorToHSV(c,hsv);
+      // Absolute chroma suppresses near-black noise and large off-white borders.
+      float chroma=hsv[1]*hsv[2]-.045f;
+      if(chroma<=0)continue;
+      float weight=chroma*chroma*(Color.alpha(c)/255f);
+      total+=weight;
+      float x=(i%n)/(n-1f),y=(i/n)/(n-1f);
+      float bin=hsv[0]/15f;
+      for(int j=(int)bin-1;j<=(int)bin+2;j++){
+        int k=(j+bins)%bins;
+        float vote=weight*(1f-.5f*Math.abs(j-bin));
+        scores[0][k]+=vote;
+        scores[1][k]+=vote*(.06f+(1-x)*y);
+        scores[2][k]+=vote*(.06f+x*(1-y));
+      }
+    }
+    if(total<n*n*.001f)return hues;
+    for(int zone=0;zone<hues.length;zone++){
+      float best=-1;
+      for(int j=0;j<bins;j++){
+        float score=scores[zone][j];
+        float distance=Math.abs(j*15f-hues[0]);
+        if(zone!=0 && Math.min(distance,360-distance)<30)score*=.45f;
+        if(score>best){best=score;hues[zone]=j*15f;}
+      }
+      if(zone!=0 && hues[zone]==hues[0])hues[zone]=(hues[0]+(zone==1?342:16))%360;
+    }
+    return hues;
+  }
   // Downsample before applying two short box filters. Never blur a full-size texture per frame.
   static Bitmap ambient(Bitmap src){
     float ratio=80f/Math.max(src.getWidth(),src.getHeight());

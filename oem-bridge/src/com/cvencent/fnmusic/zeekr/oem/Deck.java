@@ -34,11 +34,24 @@ final class Deck extends FrameLayout {
   final Transport play;
   final TextView[] tabs = new TextView[3];
   final LinearLayout captions;
-  final TextView previous, current, importFile;
+  final TextView previous, current;
   boolean showingLive;
   final SeekBar seek;
-  final ListView list;
-  final Rows rows = new Rows();
+  final ListView lyricList, queueList;
+  ListView list;
+  final Rows lyrics = new Rows(true), songs = new Rows(false);
+  Object lastSongs;
+  String rowTrack="";
+  long rowActive=-1;
+  boolean rowFull, rowCompact;
+  int rowFont, rowLyric;
+  boolean rowTranslate;
+  private final Runnable requestRows=this::loadVisibleQueue;
+  private int queueRetries;
+  private void loadVisibleQueue(){
+    if(b.screen!=this || page!=2 || !isShown() || b.nativeQueue==null)return;
+    if(b.nativeQueue.requestVisible() && queueRetries++<4)postDelayed(requestRows,350);
+  }
   final View flutter;
   final FrameLayout root;
   Cockpit cockpit;
@@ -57,7 +70,7 @@ final class Deck extends FrameLayout {
     pairedLyrics=p.getBoolean("pairedLyrics",true);motionEnabled=p.getBoolean("motion",true);showTranslation=p.getBoolean("translation",true);
   }
   void applyDisplay(){
-    readDisplay();cockpit.fingerprint="";fit();render();rows.notifyDataSetChanged();cockpit.schedule(0);
+    readDisplay();cockpit.fingerprint="";fit();render();cockpit.schedule(0);
   }
   DriveMenu menu;
   void displayOptions(){
@@ -119,10 +132,10 @@ final class Deck extends FrameLayout {
         BitmapFactory.Options o = new BitmapFactory.Options(); o.inSampleSize = 2;
         Bitmap bitmap = BitmapFactory.decodeStream(f, null, o);
         if(bitmap==null)return;
-        Bitmap haze=AlbumSleeve.ambient(bitmap);
+        Bitmap haze=AlbumSleeve.ambient(bitmap), fallback=AlbumSleeve.stage(null);
         post(() -> {
           if(b.screen!=this)return;
-          sky.setImageBitmap(bitmap);glass.road=haze;glass.refresh();
+          sky.setImageBitmap(bitmap);glass.road=haze;glass.fallback=fallback;glass.refresh();
           if(cockpit!=null){
             if(cockpit.panorama!=null)cockpit.panorama.setImageBitmap(bitmap);
             if(b.art==null)cockpit.thumb.setImageBitmap(bitmap);
@@ -137,8 +150,11 @@ final class Deck extends FrameLayout {
     String[] labels = {"播放", "歌词", "队列"};
     for (int i=0;i<3;i++) {
       int index = i;
-      TextView t = button(labels[i], v -> change(index));
-      tabs[i] = t; header.addView(t, fixed(72, 48));
+      TextView t=label(labels[i],18,INK);t.setGravity(Gravity.CENTER);t.setFocusable(true);
+      StateListDrawable selector=new StateListDrawable();
+      selector.addState(new int[]{android.R.attr.state_selected},glass.surface(24,true));
+      selector.addState(new int[0],ripple(0,24));t.setBackground(selector);
+      t.setOnClickListener(v->change(index));tabs[i]=t;header.addView(t,fixed(84,52));
     }
     header.addView(new View(a), weight());
     TextView diag = button("连接状态", v -> diagnostics()); header.addView(diag, fixed(100,48));
@@ -160,26 +176,26 @@ final class Deck extends FrameLayout {
     credits=label("",21,SOFT);
     info.addView(title, new LinearLayout.LayoutParams(-1,-2));info.addView(credits,wide(44));info.addView(artist, wide(48));
     glass.press(cover);
-    list = new ListView(a); list.setDivider(null); list.setSelector(new ColorDrawable(0x22ffffff)); list.setAdapter(rows);
-    list.setOnTouchListener((v,e) -> { manualScroll = android.os.SystemClock.elapsedRealtime()+4800; return false; });
-    list.setOnItemClickListener((v,child,i,key) -> {
-      if (b.controls == null) return;
-      if (page == 1 && i < b.lines.size()) {
-        if (b.can(ACTION_SEEK_TO)) b.controls.seekTo(b.lines.get(i).timeMs);
-        else b.toast("当前曲目不支持跳转");
-        manualScroll = 0;
-      } else if (page == 2 && i < b.queue.size()) b.select(b.queue.get(i));
+    lyricList=makeList(lyrics);queueList=makeList(songs);list=lyricList;
+    queueList.setBackground(glass.surface(24,false));queueList.setClipToOutline(true);
+    lyricList.setOnTouchListener((v,e)->{manualScroll=android.os.SystemClock.elapsedRealtime()+4800;return false;});
+    lyricList.setOnItemClickListener((v,child,i,key)->{
+      if(page!=1 || b.controls==null || i<0 || i>=b.lines.size())return;
+      if(b.can(ACTION_SEEK_TO))b.controls.seekTo(b.lines.get(i).timeMs);
+      else b.toast("当前曲目不支持跳转");
+      manualScroll=0;
     });
-    body.addView(list, fill());
+    queueList.setOnItemClickListener((v,child,i,key)->{
+      if(page==2 && b.controls!=null && i>=0 && i<b.queue.size())b.select(b.queue.get(i));
+    });
     captions=col();captions.setGravity(Gravity.CENTER_VERTICAL);body.addView(captions,fill());
     previous=label("",20,SOFT);captions.addView(previous,wide(54));
     current=label("",32,INK);current.setTypeface(Typeface.DEFAULT_BOLD);current.setSingleLine(false);current.setMaxLines(3);
     captions.addView(current,new LinearLayout.LayoutParams(-1,-2));
-    importFile=button("实时歌词   ·   导入完整 LRC",v->Picker.open(host,false));importFile.setTextColor(SOFT);
-    LinearLayout.LayoutParams importSize=fixed(260,52);importSize.topMargin=dp(18);captions.addView(importFile,importSize);
+    current.setLineSpacing(dp(5),1f);
+    previous.setTextColor(0xbbeee7e1);
     footer = col();footer.setBackground(glass.panel(30));stack.addView(footer, new LinearLayout.LayoutParams(-1,-2));
     expand.setBackground(glass.surface(24,false));
-    importFile.setBackground(glass.surface(23,false));
     LinearLayout time = row(); footer.addView(time, wide(48));
     start = label("0:00", 15, SOFT); end = label("0:00",15,SOFT); end.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
     time.addView(start,fixed(58,48)); seek = new SeekBar(new android.view.ContextThemeWrapper(a,android.R.style.Theme_Material_NoActionBar)); seek.setMax(10000);
@@ -199,7 +215,7 @@ final class Deck extends FrameLayout {
     play = new Transport(0,"播放", v -> b.playPressed());
     controls.addView(play, fixed(72,72));
     controls.addView(new Transport(1,"下一首",v -> b.skip(true)),weight());
-    controls.addView(button("语音",v -> Picker.open(host,true)),weight());
+    controls.addView(button("语音",v -> Picker.voice(host)),weight());
     root.setBackgroundColor(NIGHT);
     nativeHeader=row();nativeHeader.setBackgroundColor(NIGHT);nativeHeader.setVisibility(GONE);
     returnCar=button("‹  返回车机",v->cockpit.resumeCar());size(returnCar,21);returnCar.setTypeface(Typeface.DEFAULT_BOLD);
@@ -281,8 +297,8 @@ final class Deck extends FrameLayout {
     int margin = Math.min(dp(60), Math.round(paneWidth*.053f));
     LinearLayout stack = (LinearLayout)header.getParent();
     stack.setPadding(margin, insetTop+dp(compact ? 0:12),margin+insetRight,insetBottom+dp(compact ? 0:18));
-    int unit = Math.min(dp(80), (paneWidth-2*margin)/6);
-    for (int i=0; i<tabs.length; i++) tabs[i].getLayoutParams().width = unit;
+    int unit = Math.min(dp(full?102:84), (paneWidth-2*margin)/6);
+    for(TextView tab:tabs){tab.getLayoutParams().width=unit;tab.getLayoutParams().height=dp(compact?48:54);}
     header.getChildAt(4).getLayoutParams().width = unit*2;
     expand.getLayoutParams().width = unit;
     header.getLayoutParams().height = dp(compact?48:68);
@@ -291,7 +307,7 @@ final class Deck extends FrameLayout {
     controls.getLayoutParams().height = dp(compact?56:84);
     play.getLayoutParams().width = play.getLayoutParams().height = dp(compact?52:72);
     for (int i=0;i<header.getChildCount();i++) if (header.getChildAt(i) instanceof TextView)
-      size((TextView)header.getChildAt(i), unit<dp(58)?13:17);
+      size((TextView)header.getChildAt(i), unit<dp(58)?13:full && i<3?20:17);
     size(hero,compact?27:Math.min(56,paneWidth/scale*.061f)); size(hint,compact?14:18);
     source.setVisibility(compact ? GONE : VISIBLE);
     expand.setText(full ? (cockpit!=null && cockpit.active ? "返回" : "分屏") : cockpit!=null && cockpit.manual ? "车机" : "全屏");
@@ -309,11 +325,19 @@ final class Deck extends FrameLayout {
     if(full){glass.enter(body,16,290);glass.enter(footer,8,230);}
     else if(cockpit!=null)glass.enter(cockpit.main,10,210);
   }
+  private ListView makeList(Rows adapter){
+    ListView view=new ListView(host);view.setDivider(null);view.setSelector(new ColorDrawable(0x22ffffff));
+    view.setVisibility(GONE);view.setAdapter(adapter);body.addView(view,fill());return view;
+  }
   void change(int index) {
-    if(index==2 && b.nativeQueue!=null)b.nativeQueue.request();
-    if(page==index)return;
-    page = index; manualScroll = 0; lastRows = null; lastLine = -2;
-    render();if(full)glass.enter(body,10,205);
+    if(index<0 || index>=tabs.length)return;
+    removeCallbacks(requestRows);
+    if(page!=index){
+      body.animate().cancel();body.setAlpha(1);body.setTranslationY(0);
+      page=index;
+      render();
+    }
+    if(index==2 && b.nativeQueue!=null){queueRetries=0;postOnAnimationDelayed(requestRows,48);}
   }
   void render() {
     boolean ready = !b.title.isEmpty();
@@ -323,17 +347,16 @@ final class Deck extends FrameLayout {
       styledPage=page;
       for(int i=0;i<tabs.length;i++){
         tabs[i].setTextColor(i==page ? INK : SOFT);
-        tabs[i].setBackground(i==page?glass.surface(24,true):ripple(0,24));
         tabs[i].setSelected(i==page);
       }
-      list.setBackground(page==2?glass.surface(24,false):null);
-      list.setClipToOutline(page==2);
+      list=page==2?queueList:lyricList;
     }
     int style=idle?0:b.art!=null?1:2;
     if(shadeStyle!=style){
       shadeStyle=style;
       shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-        idle ? new int[]{0x99100813,0x060d0610,0x180d0610,0xe808050e} : b.art!=null ? new int[]{0xb5100d17,0x89110f17,0x97110f17,0xe80e0b14} : new int[]{0xe20d0a11,0xb9190e19,0xfa0c0911}));
+        idle ? new int[]{0x99100813,0x060d0610,0x180d0610,0xe808050e} : new int[]{0x4a0a090f,0x21090811,0x34090810,0x8408060e}));
+      if(currentArt==null)glass.refresh();
     }
     showingLive=page==1 && ready && !hasRows && !b.liveLine.isEmpty();
     captions.setVisibility(showingLive?VISIBLE:GONE);
@@ -341,9 +364,8 @@ final class Deck extends FrameLayout {
     intro.setGravity((idle ? Gravity.BOTTOM : Gravity.CENTER_VERTICAL) | Gravity.LEFT);
     intro.setPadding(0,0,0, idle ? dp(compact?12:44):0);
     hero.setText(page==1 ? (ready?"还未收到歌词":"请先播放歌曲") : page==2 ? "队列为空" : "一路好音乐");
-    hint.setText(page==1 && ready ? "选择本地 LRC 歌词文件  ›" : page==2 && ready ? "飞牛尚未共享播放队列" : full ? "点右上角「分屏」返回曲库选歌" : "在左侧选一首歌，开始播放");
-    hint.setTextColor(page==1 && ready ? 0xffff96a2 : SOFT);
-    hint.setOnClickListener(page==1 && ready ? v -> Picker.open(host,false) : null);
+    hint.setVisibility(page==1 && ready ? GONE : VISIBLE);
+    hint.setText(page==1 && ready ? "" : page==2 && ready ? "飞牛尚未共享播放队列" : full ? "点右上角返回曲库选歌" : "在左侧选一首歌，开始播放");
     if (idle && !full) hint.setText("登录飞牛音乐，打开你的车载曲库");
     boolean paired = full && (page!=1 || pairedLyrics) && (hasRows || showingLive) && ready && !compact && paneWidth >= dp(860);
     int albumColumn = paired ? Math.round(paneWidth*.355f*sidePercent/100f) : 0;
@@ -353,7 +375,8 @@ final class Deck extends FrameLayout {
     lyricSize(current,compact?20:full?34:26);lyricSize(previous,compact?15:full?22:18);
     current.setMaxLines(compact?2:3);
     previous.setVisibility(compact?GONE:VISIBLE);
-    importFile.setVisibility(compact && paneHeight<dp(370)?GONE:VISIBLE);
+    lyricList.setVisibility(page==1 && hasRows?VISIBLE:GONE);
+    queueList.setVisibility(page==2 && hasRows?VISIBLE:GONE);
     player.setVisibility((page==0 || paired) && ready ? VISIBLE : GONE);
     player.setOrientation(paired ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
     player.setGravity(paired ? Gravity.CENTER : Gravity.CENTER_VERTICAL);
@@ -363,28 +386,32 @@ final class Deck extends FrameLayout {
     cover.getLayoutParams().height=edge;
     cover.getLayoutParams().width=b.art==null?edge:Math.min(Math.round(1.38f*edge),paired?albumColumn-dp(44):Math.round(.48f*paneWidth));
     View info = player.getChildAt(1);
-    info.setLayoutParams(paired ? new LinearLayout.LayoutParams(-1,-2) : weight());
+    if(info.getLayoutParams().width!=(paired?-1:0))info.setLayoutParams(paired?new LinearLayout.LayoutParams(-1,-2):weight());
     info.setPadding(paired ? 0 : dp(compact?14:32),paired ? dp(12) : 0,0,0);
     title.setGravity(paired ? Gravity.CENTER:Gravity.LEFT|Gravity.CENTER_VERTICAL);
     artist.setGravity(title.getGravity());
     title.setMaxLines(paired?1:2);
     size(title,paired?24:compact?21:full?42:32); size(artist,compact?14:paired?16:19);
-    footer.setVisibility(ready ? VISIBLE : GONE); list.setVisibility(hasRows ? VISIBLE : GONE);
+    footer.setVisibility(ready ? VISIBLE : GONE);
     if (!currentId.equals(b.id)) { currentId = b.id; lastLine = -2; tracking = false; manualScroll = 0; }
     if (currentArt != b.art || cover.jacket.getDrawable()==null) {
       Bitmap image=b.art!=null&&!b.art.isRecycled()?b.art:null;
       currentArt=image;cover.art(image);
-      if(image==null){glass.album=null;glass.refresh();}
+      if(image==null){glass.album=glass.stage=null;glass.refresh();}
       else if(full)glass.enter(cover.jacket,6,280);
       if(image!=null)b.io.execute(()->{
         try{
-          Bitmap ambient=AlbumSleeve.ambient(image);
-          b.main.post(()->{if(b.screen==this && currentArt==image){glass.album=ambient;glass.refresh();}});
-        }catch(RuntimeException ignored){}
+          Bitmap stage=AlbumSleeve.stage(image);
+          Bitmap ambient=AlbumSleeve.ambient(android.os.Build.VERSION.SDK_INT>=26 && image.getConfig()==Bitmap.Config.HARDWARE?stage:image);
+          b.main.post(()->{if(b.screen==this && currentArt==image){glass.album=ambient;glass.stage=stage;glass.refresh();}});
+        }catch(RuntimeException unavailable){
+          b.main.post(()->{if(b.screen==this && currentArt==image){glass.album=glass.stage=null;glass.refresh();}});
+        }
       });
     }
     syncMotion();
-    title.setText(b.title); updateCaption();
+    if(!b.title.contentEquals(title.getText()))title.setText(b.title);
+    updateCaption();
     if (ready) {
       end.setText(fmt(b.length)); seek.setEnabled(b.can(ACTION_SEEK_TO) && b.length>0);
       play.setContentDescription(b.pauseAvailable()?"暂停":"继续播放");
@@ -392,10 +419,19 @@ final class Deck extends FrameLayout {
       int index=b.modeIndex();
       mode.setText(index==2?"随机":index==1?"单曲":index==0?"循环":index==3?"顺序":"模式");
     }
-    Object nextRows = page==1 ? b.lines : b.queue;
-    if (hasRows && lastRows != nextRows) { lastRows = nextRows; lastLine = -2; list.setSelection(0); }
-    rows.notifyDataSetChanged(); clock();
-    if(cockpit!=null)cockpit.playState();
+    boolean resized=rowCompact!=compact || rowFull!=full;
+    boolean updateLyrics=lastRows!=b.lines || resized || rowLyric!=lyricPercent || rowTranslate!=showTranslation;
+    boolean newQueue=lastSongs!=b.queue;
+    long active=b.activeId();
+    if(newQueue || resized || rowFont!=fontPercent || rowActive!=active || !rowTrack.equals(b.id)){
+      rowActive=active;rowTrack=b.id;lastSongs=b.queue;songs.notifyDataSetChanged();
+      if(newQueue)queueList.setSelection(0);
+    }
+    if(updateLyrics){lastRows=b.lines;lastLine=-2;manualScroll=0;}
+    rowCompact=compact;rowFull=full;rowLyric=lyricPercent;rowFont=fontPercent;rowTranslate=showTranslation;
+    if(updateLyrics && (page!=1 || b.lines.isEmpty()))lyrics.notifyDataSetChanged();
+    clock();
+    if(cockpit!=null && !full)cockpit.playState();
   }
   void updateCaption(){
     boolean live=page==1 && !b.title.isEmpty() && b.lines.isEmpty() && !b.liveLine.isEmpty();
@@ -422,12 +458,14 @@ final class Deck extends FrameLayout {
     while (lo<hi) { int mid=(lo+hi)>>>1; if (b.lines.get(mid).timeMs<=p+150) lo=mid+1; else hi=mid; }
     boolean resume = manualScroll>0 && android.os.SystemClock.elapsedRealtime()>=manualScroll;
     if (lo-1!=lastLine || resume) {
-      lastLine = lo-1; rows.notifyDataSetChanged();
-      if (resume) manualScroll = 0;
-      if(manualScroll==0 && lastLine>=0){
-        int offset=Math.max(0,list.getHeight()/2-dp(30));
-        if(glass.motion())list.smoothScrollToPositionFromTop(lastLine,offset,240);
-        else list.setSelectionFromTop(lastLine,offset);
+      boolean first=lastLine==-2;
+      lastLine=lo-1;lyrics.notifyDataSetChanged();
+      if(resume)manualScroll=0;
+      if(manualScroll==0){
+        int offset=Math.max(0,(lyricList.getHeight()>0?lyricList.getHeight():body.getHeight())/2-dp(30));
+        if(lastLine<0)lyricList.setSelection(0);
+        else if(!first && glass.motion())lyricList.smoothScrollToPositionFromTop(lastLine,offset,180);
+        else lyricList.setSelectionFromTop(lastLine,offset);
       }
     }
   }
@@ -466,25 +504,27 @@ final class Deck extends FrameLayout {
     options.note(EventLog.recent());options.show();
   }
   final class Rows extends BaseAdapter {
-    public int getCount(){ return page==1?b.lines.size():page==2?b.queue.size():0; }
-    public Object getItem(int i){ return page==1?b.lines.get(i):b.queue.get(i); }
+    final boolean timed;
+    Rows(boolean timed){this.timed=timed;}
+    public int getCount(){return timed?b.lines.size():b.queue.size();}
+    public Object getItem(int i){return timed?b.lines.get(i):b.queue.get(i);}
     public long getItemId(int i){return i;}
     public View getView(int i, View convert, ViewGroup parent){
       TextView v = convert instanceof TextView ? (TextView)convert : label("",20,INK);
       boolean active;
-      if (page==1) {
+      if (timed) {
         LrcParser.Line line=b.lines.get(i); active=i==lastLine;
         String translated=showTranslation?b.translationAt(line.timeMs):"";
         v.setSingleLine(false); v.setMaxLines(translated.isEmpty()?3:5); lyricSize(v,compact?19:full?30:24);
         v.setText(translated.isEmpty() || translated.equals(line.text)?line.text:line.text+"\n"+translated);
       } else {
         QueueItem item=b.queue.get(i); MediaDescriptionCompat d=item.getDescription();
-        active=(item.getQueueId()>=0 && item.getQueueId()==b.activeId()) || (!b.id.isEmpty() && b.id.equals(d.getMediaId()));
-        v.setSingleLine(true); v.setText(String.format(Locale.US,"%02d     ",i+1)+Objects.toString(d.getTitle(),"未命名")+"    "+Objects.toString(d.getSubtitle(),"")); size(v,compact?16:20);
+        active=(item.getQueueId()>=0 && item.getQueueId()==rowActive) || (!b.id.isEmpty() && b.id.equals(d.getMediaId()));
+        v.setText((i<9?"0":"")+(i+1)+"     "+Objects.toString(d.getTitle(),"未命名")+"    "+Objects.toString(d.getSubtitle(),""));size(v,compact?16:20);
       }
       v.setPadding(dp(14),dp(8),dp(14),dp(8)); v.setMinHeight(dp(compact?50:64));
-      v.setTypeface(active?Typeface.DEFAULT_BOLD:Typeface.DEFAULT);v.setTextColor(active?(page==1?INK:0xffffc1ac):page==1?0xbff8edf1:SOFT);
-      v.setBackground(active && page==2?round(0x29ffad96,16):null);return v;
+      v.setTypeface(active?Typeface.DEFAULT_BOLD:Typeface.DEFAULT);v.setTextColor(active?(timed?INK:0xffffc1ac):timed?0xbff8edf1:SOFT);
+      v.setBackground(active && !timed?round(0x29ffad96,16):null);return v;
     }
   }
   long nextPowerCheck;
@@ -503,7 +543,7 @@ final class Deck extends FrameLayout {
     if(cockpit!=null && cockpit.playingMark.isShown())cockpit.playingMark.invalidate();
   }
   protected void onWindowVisibilityChanged(int v){ super.onWindowVisibilityChanged(v);syncMotion(); if (tick!=null) {removeCallbacks(tick); if(v==VISIBLE) post(tick);} }
-  protected void onDetachedFromWindow(){removeCallbacks(tick);super.onDetachedFromWindow();}
+  protected void onDetachedFromWindow(){removeCallbacks(requestRows);removeCallbacks(tick);super.onDetachedFromWindow();}
   int dp(float n){return Math.round(n*scale);}
   void size(TextView v,float n){v.setTextSize(TypedValue.COMPLEX_UNIT_DIP,n*fontPercent/100f);}
   void lyricSize(TextView v,float n){v.setTextSize(TypedValue.COMPLEX_UNIT_DIP,n*lyricPercent/100f);}

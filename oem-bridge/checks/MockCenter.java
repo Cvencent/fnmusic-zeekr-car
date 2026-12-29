@@ -14,7 +14,14 @@ public final class MockCenter {
   public volatile boolean registered, recovered, deny;
   public volatile String owner="another.app", answer="", lyric="", title="";
   public volatile JSONObject response;
-  public volatile int published,queueCount,requests;
+  public volatile int published,queueCount,requests,infoChanges;
+  public volatile boolean readLyricsOnClock;
+  public volatile String clockLyric="";
+  public IBinder queryInfo()throws RemoteException{return endpoint(control,10);}
+  public void grantAgain()throws RemoteException{
+    owner="com.trim.music";
+    call(control,25,x->x.writeString(owner)).recycle();
+  }
   public final List<Integer> operations=new java.util.concurrent.CopyOnWriteArrayList<>();
   final IBinder token=new Binder();
   public volatile boolean holdRegistration,refuseType,failProgress,failInfo,delayOwner;
@@ -37,7 +44,9 @@ public final class MockCenter {
     waitingGrant=null;
     call(grant,1,p->p.writeStrongBinder(token)).recycle();
   }
-  public void install(){CarMediaLink.connector=link->link.attach(android.os.Process.myUid(),router);}
+  public void attach(CarMediaLink link){link.attach(android.os.Process.myUid(),router);}
+  public void install(){CarMediaLink.connector=this::attach;}
+  public volatile Runnable onFirstOwnerRead;
   static void require(boolean ok){if(!ok)throw new AssertionError("mock protocol");}
   static Parcel call(IBinder dest,int op,Consumer<Parcel> write)throws RemoteException{
     Parcel in=Parcel.obtain(),out=Parcel.obtain();
@@ -109,10 +118,17 @@ public final class MockCenter {
             slowInfo.await(6,java.util.concurrent.TimeUnit.SECONDS);
           }catch(InterruptedException ex){Thread.currentThread().interrupt();}
           finally{slowInfo.countDown();}
-          info=in.readStrongBinder();title=field(info,2);lyric=field(info,12);published++;out.writeInt(1);break;
-        case 11:if(failProgress)throw new RemoteException("progress failed");require(in.readLong()>=0);break;
+          IBinder next=in.readStrongBinder();if(info!=null && info!=next)infoChanges++;
+          info=next;title=field(info,2);lyric=field(info,12);published++;out.writeInt(1);break;
+        case 11:
+          if(failProgress)throw new RemoteException("progress failed");require(in.readLong()>=0);
+          if(readLyricsOnClock && info!=null)clockLyric=field(info,12);
+          break;
         case 31:require(in.readInt()==6 && in.readInt()==0);queueCount=in.readInt();break;
-        case 44:out.writeString(owner);break;
+        case 44:
+          Runnable callback=onFirstOwnerRead;onFirstOwnerRead=null;
+          if(callback!=null)callback.run();
+          out.writeString(owner);break;
         default:return false;
       }return true;
     }

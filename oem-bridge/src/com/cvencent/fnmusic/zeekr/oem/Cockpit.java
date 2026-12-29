@@ -162,7 +162,7 @@ final class Cockpit extends FrameLayout {
     query.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH|android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
     query.setOnEditorActionListener((v,id,event)->{if(id==3 || (event!=null && event.getKeyCode()==66 && event.getAction()==0)){submit();return true;}return false;});
     searchBar.addView(query,d.weight());searchBar.addView(d.button("清空",v->{cancelDismiss();query.setText("");query.requestFocus();keyboard(true);}),d.fixed(75,54));
-    searchBar.addView(action("搜索",v->submit(),true),d.fixed(105,54));searchBar.addView(d.button("语音点歌",v->Picker.open(d.host,true)),d.fixed(126,54));
+    searchBar.addView(action("搜索",v->submit(),true),d.fixed(105,54));searchBar.addView(d.button("语音点歌",v->Picker.voice(d.host)),d.fixed(126,54));
     setVisibility(GONE);
   }
   void start(){d.root.post(watch);}

@@ -75,8 +75,42 @@ public final class OemBridge {
     return collectionStart!=null ? !id.isEmpty() && !id.equals(collectionStart) : req.accepts(title,artist,album);
   }
   private long revision;
+  private volatile int artSequence;
+  private void compareArtwork(Bitmap previous,Bitmap candidate,int sequence){
+    io.execute(()->{
+      if(sequence!=artSequence || candidate.isRecycled())return;
+      try{if(candidate.sameAs(previous))return;}catch(RuntimeException unavailable){/* replace unreadable artwork */}
+      main.post(()->{
+        if(sequence!=artSequence || owner==null || art!=previous || candidate.isRecycled())return;
+        art=candidate;
+        long token=++revision;
+        refresh();
+        io.execute(()->writeCover(candidate,token));
+      });
+    });
+  }
   private Uri cover;
-  private String raw = "";
+  private String raw = "", vehicleTimeline="", liveTimeline="", vehicleTranslation="";
+  private static String cleanLine(String text){
+    return text.substring(0,Math.min(512,text.length())).replace('\r',' ').replace('\n',' ').replace('\t',' ').trim();
+  }
+  private static void appendTimed(StringBuilder out,long ms,String text){
+    long minutes=ms/60000, seconds=ms/1000%60, fraction=ms%1000;
+    out.append('[');if(minutes<10)out.append('0');out.append(minutes).append(':');
+    if(seconds<10)out.append('0');out.append(seconds).append('.');
+    if(fraction<100)out.append('0');if(fraction<10)out.append('0');
+    out.append(fraction).append(']').append(text).append('\n');
+  }
+  static String timeline(List<LrcParser.Line> parsed){
+    StringBuilder out=new StringBuilder();
+    for(LrcParser.Line line:parsed){
+      String text=cleanLine(line.text);
+      if(text.isEmpty())continue;
+      if(out.length()+text.length()+24>65536)break;
+      appendTimed(out,line.timeMs,text);
+    }
+    return out.toString();
+  }
   String liveLine = "", previousLine = "";
   private long lastPosition = -1;
   private String artworkKey = "";
@@ -86,9 +120,21 @@ public final class OemBridge {
     String name = display.substring(prefix.length()).trim();
     return name.equals(subtitle) || subtitle.equals(title) ? "" : name;
   }
-  void resetLive(){liveLine=previousLine="";lastPosition=-1;}
+  private final Runnable clearGap=this::endCaption;
+  private void endCaption(){
+    if(liveLine.isEmpty())return;
+    resetLive();
+    if(screen!=null)screen.updateCaption();
+    overlay.run();
+  }
+  void resetLive(){gapPending=false;main.removeCallbacks(clearGap);liveLine=previousLine="";lastPosition=-1;}
+  private boolean gapPending;
   void updateLine(String value){
-    if(value.isEmpty()){resetLive();return;}
+    if(value.isEmpty()){
+      if(!liveLine.isEmpty() && !gapPending){gapPending=true;main.postDelayed(clearGap,700);}
+      return;
+    }
+    gapPending=false;main.removeCallbacks(clearGap);
     if(!liveLine.equals(value)){
       long now=position();previousLine=lastPosition>=0 && now>=lastPosition && now-lastPosition<18000?liveLine:"";
       liveLine=value;lastPosition=now;
@@ -118,16 +164,19 @@ public final class OemBridge {
   private OemBridge(Context context) { ctx = context.getApplicationContext();overlay=new LyricWindow(this); }
   final TreeMap<Long,String> receivedLines=new TreeMap<>();
   String vehicleLyrics(){
-    if(!raw.isEmpty())return raw;
-    if(liveLine.isEmpty())return "";
-    long stamp=Math.max(0,lastPosition);
-    receivedLines.put(stamp,liveLine.substring(0,Math.min(liveLine.length(),512)).replace('\n',' '));
-    while(receivedLines.size()>100)receivedLines.pollFirstEntry();
-    StringBuilder text=new StringBuilder();
-    for(Map.Entry<Long,String> e:receivedLines.entrySet()){
-      long ms=e.getKey();text.append(String.format(Locale.ROOT,"[%02d:%02d.%03d]",ms/60000,(ms/1000)%60,ms%1000)).append(e.getValue()).append('\n');
+    if(!raw.isEmpty())return vehicleTimeline;
+    if(!liveLine.isEmpty() && lastPosition>=0){
+      String value=cleanLine(liveLine);
+      if(!value.equals(receivedLines.get(lastPosition))){
+        receivedLines.put(lastPosition,value);
+        while(receivedLines.size()>100)receivedLines.pollFirstEntry();
+        StringBuilder text=new StringBuilder();
+        for(Map.Entry<Long,String> e:receivedLines.entrySet())appendTimed(text,e.getKey(),e.getValue());
+        liveTimeline=text.toString();
+      }
     }
-    return text.toString();
+    // Gaps between subtitles don't invalidate the lyrics for this track.
+    return liveTimeline;
   }
   public static void attach(Context context) {
     if (live != null) return;
@@ -143,8 +192,8 @@ public final class OemBridge {
       public void onActivityDestroyed(Activity a) {
         if (live.screen != null && live.screen.getContext() == a) live.screen = null;
       }
-      public void onActivityStarted(Activity a) {if(a.getClass().getName().equals("com.trim.music.MainActivity")){live.overlay.foreground=true;live.overlay.hide();}}
-      public void onActivityResumed(Activity a) {}
+      public void onActivityStarted(Activity a) {if(a.getClass().getName().equals("com.trim.music.MainActivity")){live.overlay.foreground=true;live.overlay.run();}}
+      public void onActivityResumed(Activity a) {if(a.getClass().getName().equals("com.trim.music.MainActivity"))live.overlay.run();}
       public void onActivityPaused(Activity a) {}
       public void onActivityStopped(Activity a) {if(live.screen!=null && live.screen.host==a){live.overlay.foreground=false;live.overlay.run();}}
       public void onActivitySaveInstanceState(Activity a, Bundle b) {}
@@ -176,7 +225,8 @@ public final class OemBridge {
     String source=standard?"标准安卓播放 · 已断开车机联动":link==null?"等待车机连接":link.ownership();
     String transport=controls==null?"未连接播放器":state==null?"等待播放器状态":playing()?"正在播放":
         state.getState()==STATE_ERROR?"播放器错误 "+state.getErrorCode():state.getState()==STATE_BUFFERING?"缓冲中":title.isEmpty()?"还未选择曲目":"已暂停";
-    return source+"\n"+status+"\n"+transport+"    队列 "+queue.size()+" 首    "+lyricsStatus()+(playNote.isEmpty()?"":"\n"+playNote);
+    return source+"\n"+status+"\n"+transport+"    队列 "+queue.size()+" 首    "+lyricsStatus()
+        +(link==null?"":link.cardReport())+(playNote.isEmpty()?"":"\n"+playNote);
   }
   String playHint(){return SystemClock.elapsedRealtime()<noteUntil?playNote:"";}
   private void feedback(String message){
@@ -214,7 +264,10 @@ public final class OemBridge {
   boolean playCurrentOrRecent(){
     if(playing())return true;
     if(!title.isEmpty() && controls!=null){controls.play();return true;}
-    if(screen!=null && screen.cockpit!=null && screen.cockpit.playFirstVisible())return true;
+    if(screen!=null && screen.cockpit!=null && screen.cockpit.playFirstVisible()){
+      if(link!=null)link.playingSoon();
+      return true;
+    }
     feedback("没有可继续的曲目，请在飞牛首页点选一首歌");return false;
   }
   void beforeTouchPlay(Runnable action){
@@ -224,6 +277,7 @@ public final class OemBridge {
       playNote="";noteUntil=0;
       action.run();
       if(!playNote.isEmpty())return;
+      if(link!=null && serial==playSerial)link.playingSoon();
       EventLog.log("播放","已向飞牛提交播放操作");
       main.postDelayed(()->{
         if(serial!=playSerial || playing() || !overlay.foreground)return;
@@ -418,7 +472,7 @@ public final class OemBridge {
   private void createLink(Object service){
     Intent launch=ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
     PendingIntent open=PendingIntent.getActivity(ctx,0,launch,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
-    link=new CarMediaLink(ctx,controls,open,text->{status=text;refresh();});
+    link=new CarMediaLink(ctx,controls,open,text->status=text);
     link.sourceLost=()->{if(owner==service){pauseRequested();if(nativeQueue!=null)nativeQueue.cancel();}};
     link.search=this::search;
     link.commands=new CarCommands(this,link)::run;
@@ -469,7 +523,7 @@ public final class OemBridge {
     return new CarMediaLink.Info(id,title,artist,album,length,position(),playing(),cover,vehicleLyrics())
         .session(activeId(),state==null?0:state.getActions(),
             modeIndex()==2?2:modeIndex()==1?1:0,nativeQueue!=null?nativeQueue.mode>=0:can(ACTION_SET_REPEAT_MODE)||can(ACTION_SET_SHUFFLE_MODE),
-            heartSupported && can(ACTION_SET_RATING),liked,translated);
+            heartSupported && can(ACTION_SET_RATING),liked,vehicleTranslation);
   }
   void publish() {
     overlay.run();
@@ -500,25 +554,42 @@ public final class OemBridge {
     if (artist.isEmpty()) artist = sub;
     String realArtist=liveArtist(title,display,artist,sub);
     if(!realArtist.isEmpty())artist=realArtist;
+    // FN can omit both subtitle and artist between two lines. Keep the artist
+    // encoded in its display title so that a derived track ID stays stable.
+    else if(artist.isEmpty() && !title.isEmpty() && display.startsWith(title+" - "))
+      artist=display.substring(title.length()+3).trim();
     album = field(m, METADATA_KEY_ALBUM);
     length = m == null ? 0 : Math.max(0, m.getLong(METADATA_KEY_DURATION));
     String next = field(m, METADATA_KEY_MEDIA_ID);
     if (next.isEmpty() || next.contains("://") || next.length() > 180) next = title.isEmpty() ? "" : UUID.nameUUIDFromBytes((title + "\n" + artist + "\n" + album).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
     boolean changed=!id.equals(next) || !title.equals(oldTitle) || m==null;
-    if (changed) { ++pauseGeneration;receivedLines.clear();setLyrics(""); resetLive(); clearCover(); ++revision; }
+    if (changed) { ++pauseGeneration;++artSequence;receivedLines.clear();liveTimeline=vehicleTranslation="";setLyrics("");resetLive();clearCover();++revision; }
     id = next;
     if(changed && nativeQueue!=null)nativeQueue.changed();
     updateLine(realArtist.isEmpty()?"":sub);
     String key=field(m,"artworkCacheKey");
     if(key.isEmpty())key=field(m,METADATA_KEY_DISPLAY_ICON_URI);
-    boolean reuse=!changed && oldArt!=null && !oldArt.isRecycled() && !key.isEmpty() && key.equals(artworkKey);
-    artworkKey=key;
+    if(key.isEmpty())key=field(m,METADATA_KEY_ALBUM_ART_URI);
+    if(key.isEmpty())key=field(m,METADATA_KEY_ART_URI);
+    boolean keep=!changed && oldArt!=null && !oldArt.isRecycled();
+    boolean reuse=keep && !key.isEmpty() && key.equals(artworkKey);
     art = reuse?oldArt:null;
     if (m != null) {
       if(!reuse)for (String bitmapKey : new String[]{METADATA_KEY_ALBUM_ART, METADATA_KEY_ART, METADATA_KEY_DISPLAY_ICON}) {
         art = m.getBitmap(bitmapKey);
         if (art != null && !art.isRecycled()) break;
         art = null;
+      }
+      // Some sessions emit a newly parcelled copy of the same bitmap, or no
+      // bitmap at all, when the subtitle changes. Keep the granted cover URI.
+      if(art!=null || changed)artworkKey=key;
+      if(art!=null)++artSequence;
+      if(keep && art!=oldArt){
+        if(art==null)art=oldArt;
+        else if(key.isEmpty() && art.getWidth()==oldArt.getWidth() && art.getHeight()==oldArt.getHeight()){
+          compareArtwork(oldArt,art,artSequence);
+          art=oldArt;
+        }
       }
       for (String name : m.keySet()) {
         if (!LYRIC_FIELD.matcher(name).matches()) continue;
@@ -539,7 +610,10 @@ public final class OemBridge {
       }
     }
     if(translated.isEmpty())translations=Collections.emptyList();
-    if(screen!=null && !translated.equals(oldTranslation))screen.lastRows=null;
+    if(changed || !translated.equals(oldTranslation)){
+      vehicleTranslation=timeline(translations);
+      if(screen!=null)screen.lastRows=null;
+    }
     heartSupported=m!=null && ratingStyle()==android.support.v4.media.RatingCompat.RATING_HEART;
     liked=heartSupported && Boolean.TRUE.equals(favorite());
     if(!changed && oldHeart==heartSupported && oldLiked==liked && oldTranslation.equals(translated) && oldArt==art && oldLength==length && oldArtist.equals(artist) && oldAlbum.equals(album) && oldLines==lines){
@@ -562,7 +636,7 @@ public final class OemBridge {
     if (data.length() > 65536 || data.chars().filter(c -> c == '[').limit(4097).count() > 4096) return false;
     List<LrcParser.Line> parsed = LrcParser.parse(data);
     if (!data.isEmpty() && parsed.isEmpty()) return false;
-    lines = parsed; raw = data; return true;
+    lines=parsed;raw=data;vehicleTimeline=timeline(parsed);return true;
   }
   void clearCover() {
     if (cover != null) {
