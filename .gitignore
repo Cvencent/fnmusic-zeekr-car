@@ -14,9 +14,12 @@ captures/
 *.jks
 *.keystore
 
-# 签名安装包通过 GitHub Releases 分发
-release/*.apk
-release/*.png
+# 本地构建、签名产物、截图和预览数据
+/release/
+*.apk
+*.aab
+*.p12
+*.pem
 oem-bridge/__pycache__/
 *.apk.idsig
 

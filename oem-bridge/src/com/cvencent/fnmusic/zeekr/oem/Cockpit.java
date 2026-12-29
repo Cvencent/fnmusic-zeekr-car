@@ -13,7 +13,11 @@ import static com.cvencent.fnmusic.zeekr.oem.MusicSurface.*;
 /** Landscape navigation over the host's own active music pages. Unknown routes stay accessible. */
 final class Cockpit extends FrameLayout {
   static final int HOME=1, LIB=2, SEARCH=3, SETS=4, DETAIL=5, TRACKS=6;
-  static final int DIM=0xffb9afb8, ACCENT=0xffff899b, PANEL=0xff241e27;
+  static final int DIM=0xffd7cbd0, ACCENT=0xffffb2a0, PANEL=0xff28232b;
+  final ImageView ambient;
+  ImageView panorama;
+  int drawnMode;
+  Bitmap thumbArt;
   final Deck d;
   final MusicSurface surface;
   final LinearLayout root,rail,main,bar,header;
@@ -24,10 +28,31 @@ final class Cockpit extends FrameLayout {
   final ProgressBar meter;
   final View[] nav=new View[4];
   final Map<TextView,Entry> displayed=new HashMap<>();
+  final Map<TextView,FrameLayout> artSlots=new HashMap<>();
+  final ImageView liveCover;
+  final PlayingMark playingMark;
+  final class PlayingMark extends View {
+    final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+    PlayingMark(){super(d.host);paint.setColor(ACCENT);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);}
+    protected void onDraw(Canvas canvas){
+      boolean moving=d.b.playing() && isShown() && getWindowVisibility()==VISIBLE && d.glass.motion();
+      double t=moving?SystemClock.uptimeMillis()*.006:0;
+      float w=getWidth()/9f,h=getHeight();
+      for(int i=0;i<4;i++){
+        float span=h*(float)(.28+.13*Math.sin(t*(1+i*.22)+i*2.1));float x=(.4f+2.2f*i)*w;
+        canvas.drawRoundRect(x,h*.5f-span,x+w,h*.5f+span,w/2,w/2,paint);
+      }
+      if(moving)postInvalidateDelayed(90);
+    }
+  }
   final EditText query;
   final LinearLayout searchBar;
   String submitted="",pendingPlay="";
-  int restoreSteps;
+  int restoreSteps,restoreMode,restorePhase;
+  boolean fromSets;
+  String firstLabel="";
+  long restoreDeadline,restoreStable;
+  String restoreFrame="",restoreTitle="";
   boolean active,small,manual,disabled;
   int mode,goal,steps,unit,ww,hh,lastWidth,lastHeight;
   long after,unknownSince,routeDeadline;
@@ -47,7 +72,7 @@ final class Cockpit extends FrameLayout {
         for(String name:CATEGORIES)layout.items.add(new Entry(-1,1,name,new Rect(),false));
         drawPage(layout);
       }else{
-        header.removeAllViews();content.removeAllViews();displayed.clear();
+        header.removeAllViews();content.removeAllViews();clearGrid();
         heading.setText(dest==SETS?"我的歌单":"首页");heading.setPadding(0,0,0,0);header.addView(heading,d.weight());
       }
     }finally{mode=actual;}
@@ -81,30 +106,40 @@ final class Cockpit extends FrameLayout {
   }
   Page current=new Page();
   String fingerprint="", requested="", detail="", count="";
+  Bitmap detailArt;
+  FrameLayout detailSlot;
   final Runnable watch=new Runnable(){public void run(){
-    if(!isAttachedToWindow()) return;
+    if(!isAttachedToWindow() || d.b.queueBusy()) return;
     try{if(!small && getWindowVisibility()==VISIBLE && d.host.hasWindowFocus() && !d.full) sync();}
     catch(ReflectiveOperationException | RuntimeException | LinkageError ex){
       disabled=true;active=false;show();EventLog.log("UI","保留飞牛原页 "+ex.getClass().getSimpleName());return;
     }
     long now=SystemClock.uptimeMillis();
     boolean busy=goal!=0 || leaving!=0;
+    if(active && !manual && unknownSince!=0){schedule(160);return;}
     if(!busy && loading.getVisibility()==VISIBLE)navPending(false);
     schedule(busy||now<fastUntil ? Math.max(32,after-now) : active?390:750);
   }};
   Cockpit(Deck deck){
     super(deck.host);d=deck;surface=new MusicSurface(d.flutter);
-    root=d.col();root.setBackgroundColor(NIGHT);root.setClickable(true);addView(root,d.fill());
+    liveCover=new ImageView(getContext());liveCover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+    playingMark=new PlayingMark();
+    setBackgroundColor(NIGHT);
+    ambient=new ImageView(getContext());ambient.setScaleType(ImageView.ScaleType.CENTER_CROP);addView(ambient,d.fill());
+    root=d.col();root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+        new int[]{0xad121017,0xb3110e15,0xe6110e15,0xf4111017}));root.setClickable(true);addView(root,d.fill());
     LinearLayout work=d.row();root.addView(work,new LinearLayout.LayoutParams(-1,0,1));
     rail=d.col();rail.setGravity(Gravity.CENTER_HORIZONTAL);work.addView(rail,d.fixed(120,1));
+    rail.setBackground(d.round(0x4014101d,27));
     ImageView logo=new ImageView(getContext());logo.setImageDrawable(d.host.getApplicationInfo().loadIcon(d.host.getPackageManager()));logo.setContentDescription("飞牛音乐");rail.addView(logo,d.fixed(58,58));
     String[] names={"首页","曲库","搜索","歌单"};
     for(int i=0;i<4;i++){
       final int dest=i+1;LinearLayout item=d.row();item.setGravity(Gravity.CENTER);item.setFocusable(true);item.setOnClickListener(v->go(dest));
       item.addView(new Icon(dest),d.fixed(28,28));TextView t=d.label(names[i],18,INK);t.setGravity(Gravity.CENTER);item.addView(t,d.fixed(60,48));
-      rail.addView(item,new LinearLayout.LayoutParams(-1,0,1));nav[i]=item;
+      rail.addView(item,new LinearLayout.LayoutParams(-1,0,1));nav[i]=item;d.glass.press(item);
     }
-    original=d.button("更多",v->nativePage());rail.addView(original,d.wide(54));
+    original=d.button("更多",v->more());rail.addView(original,d.wide(54));
+    original.setOnLongClickListener(v->{d.adjustDock();return true;});
     main=d.col();work.addView(main,d.weight());header=d.row();main.addView(header,d.wide(80));
     heading=d.label("",34,INK);heading.setTypeface(Typeface.DEFAULT_BOLD);sub=d.label("",17,DIM);
     FrameLayout panel=new FrameLayout(getContext());main.addView(panel,new LinearLayout.LayoutParams(-1,0,1));
@@ -113,7 +148,7 @@ final class Cockpit extends FrameLayout {
     loading.setIndeterminate(true);loading.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(ACCENT));
     loading.setVisibility(GONE);panel.addView(loading,new FrameLayout.LayoutParams(-1,d.dp(5),Gravity.TOP));
     meter=new ProgressBar(getContext(),null,android.R.attr.progressBarStyleHorizontal);meter.setMax(10000);meter.setProgressTintList(android.content.res.ColorStateList.valueOf(RED));meter.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0xff403740));root.addView(meter,d.wide(4));
-    bar=d.row();bar.setBackgroundColor(0xff1c171f);root.addView(bar,d.wide(90));
+    bar=d.row();bar.setBackground(d.glass.panel(26));root.addView(bar,d.wide(90));
     LinearLayout meta=d.row();meta.setOnClickListener(v->open(0));meta.setBackground(d.ripple(0,12));bar.addView(meta,d.weight());
     thumb=new ImageView(getContext());thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);thumb.setBackground(d.round(PANEL,9));thumb.setClipToOutline(true);meta.addView(thumb,d.fixed(60,60));
     LinearLayout text=d.col();text.setGravity(Gravity.CENTER_VERTICAL);meta.addView(text,d.weight());song=d.label("",20,INK);song.setTypeface(Typeface.DEFAULT_BOLD);by=d.label("",15,DIM);text.addView(song,wrap());text.addView(by,wrap());
@@ -122,10 +157,11 @@ final class Cockpit extends FrameLayout {
     bar.addView(d.new Transport(1,"下一首",v->d.controls.getChildAt(3).performClick()),d.fixed(80,68));
     bar.addView(d.button("歌词",v->open(1)),d.fixed(92,56));bar.addView(d.button("队列",v->open(2)),d.fixed(92,56));
     searchBar=d.row();query=new EditText(new android.view.ContextThemeWrapper(getContext(),android.R.style.Theme_Material_NoActionBar));
-    query.setSingleLine(true);query.setHint("搜索歌曲、歌手或歌单");query.setTextColor(INK);query.setHintTextColor(DIM);query.setBackground(d.round(PANEL,28));query.setPadding(d.dp(20),0,d.dp(16),0);
+    query.setOnTouchListener((v,event)->{if(event.getActionMasked()==MotionEvent.ACTION_DOWN)cancelDismiss();return false;});
+    query.setSingleLine(true);query.setHint("搜索歌曲、歌手或歌单");query.setTextColor(INK);query.setHintTextColor(DIM);query.setBackground(d.glass.surface(28,false));query.setPadding(d.dp(20),0,d.dp(16),0);
     query.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH|android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
     query.setOnEditorActionListener((v,id,event)->{if(id==3 || (event!=null && event.getKeyCode()==66 && event.getAction()==0)){submit();return true;}return false;});
-    searchBar.addView(query,d.weight());searchBar.addView(d.button("清空",v->{query.setText("");query.requestFocus();}),d.fixed(75,54));
+    searchBar.addView(query,d.weight());searchBar.addView(d.button("清空",v->{cancelDismiss();query.setText("");query.requestFocus();keyboard(true);}),d.fixed(75,54));
     searchBar.addView(action("搜索",v->submit(),true),d.fixed(105,54));searchBar.addView(d.button("语音点歌",v->Picker.open(d.host,true)),d.fixed(126,54));
     setVisibility(GONE);
   }
@@ -140,9 +176,10 @@ final class Cockpit extends FrameLayout {
   void resize(boolean minimal){
     small=minimal;int w=d.root.getWidth(),h=d.root.getHeight();
     if(small || d.full){show();return;}
-    if(w!=lastWidth||h!=lastHeight){lastWidth=w;lastHeight=h;fingerprint="";}
-    unit=Math.round(100*Math.max(d.scale*.88f,Math.min(d.scale*1.55f,Math.min(w/1160f,h/645f))));
-    boolean tight=h<u(520)||w<u(980);
+    int available=h-d.insetTop-d.insetBottom, width=w-d.insetRight;
+    if(width!=lastWidth||available!=lastHeight){lastWidth=width;lastHeight=available;fingerprint="";}
+    unit=Math.round(100*Math.max(d.scale*.88f,Math.min(d.scale*1.55f,Math.min(width/1160f,available/645f))));
+    boolean tight=available<u(520)||width<u(980);
     int rw=u(tight?94:154),bh=u(tight?68:90),top=d.insetTop+u(tight?1:12),bottom=d.insetBottom;
     root.setPadding(0,top,d.insetRight,bottom);rail.setLayoutParams(new LinearLayout.LayoutParams(rw,-1));rail.setPadding(u(9),u(6),u(9),u(6));
     rail.getChildAt(0).setLayoutParams(box(52,tight?0:70));
@@ -151,7 +188,12 @@ final class Cockpit extends FrameLayout {
     main.setPadding(u(16),0,u(30),u(12));int headerHeight=u(tight?60:86);header.setLayoutParams(line(tight?60:86));
     font(heading,tight?26:33);font(sub,16);
     ww=w-rw-u(46)-d.insetRight;hh=h-top-bottom-headerHeight-bh-d.dp(4)-u(12);
-    bar.setLayoutParams(new LinearLayout.LayoutParams(-1,bh));bar.setPadding(u(28),0,u(24),0);
+    LinearLayout.LayoutParams strip=new LinearLayout.LayoutParams(-1,bh);strip.setMargins(u(14),0,u(14),0);bar.setLayoutParams(strip);
+    LinearLayout.LayoutParams track=d.wide(4);track.setMargins(u(44),0,u(44),0);meter.setLayoutParams(track);
+    bar.setPadding(u(16),0,u(16),0);
+    int room=available-bh-d.dp(4)-(top-d.insetTop)-u(tight?57:144);
+    int space=Math.max(0,(room/4-u(68))/2);
+    for(View v:nav){LinearLayout.LayoutParams pos=new LinearLayout.LayoutParams(-1,0,1);pos.setMargins(0,space,0,space);v.setLayoutParams(pos);}
     int edge=tight?49:61;thumb.setLayoutParams(box(edge,edge));((View)song.getParent()).setPadding(u(16),0,u(12),0);font(song,19);font(by,15);
     for(int i=1;i<6;i++){View v=bar.getChildAt(i);v.setLayoutParams(box(i==2?edge:tight?62:91,i==2?edge:tight?54:68));if(i>3)font((TextView)v,18);}
     show();requestLayout();
@@ -165,20 +207,95 @@ final class Cockpit extends FrameLayout {
     if(!on && !d.full && !manual && !small && mode==0) d.hint.setText("登录飞牛音乐，打开你的车载曲库");
     d.header.setVisibility(!on && d.b.title.isEmpty() && !manual && !d.full ? INVISIBLE : VISIBLE);
   }
-  void nativePage(){forgetPages();manual=true;goal=leaving=0;show();d.hint.setText("点击右上角「车机」回到横屏浏览");}
-  void resumeCar(){manual=false;fingerprint="";active=false;show();d.render();after=0;}
+  void more(){
+    if(d.menu!=null && d.menu.isShowing())return;
+    keyboard(false);
+    DriveMenu menu=new DriveMenu(d,"更多");
+    menu.item("车机连接状态","查看   ›",false,d::diagnostics);
+    menu.item("底栏高度",(d.dockPercent==0?"系统":d.dockPercent+"%")+"   ›",false,d::adjustDock);
+    menu.item("悬浮歌词",d.b.overlay.label()+"   ›",false,()->d.b.overlay.settings(d));
+    menu.item("显示与歌词","调整   ›",false,d::displayOptions);
+    menu.item("飞牛原版页面","全宽打开   ›",false,this::nativePage);
+    menu.show();
+  }
+  boolean returning, automaticFallback;
+  long transitionUntil;
+  void fallback(){
+    nativePage();automaticFallback=true;
+  }
+  int returnSteps;
+  long returnUntil;
+  String lastReturnPage="";
+  void nativePage(){
+    if(d.b.queueBusy()){d.b.nativeQueue.cancel();return;}
+    if(d.b.nativeQueue!=null)d.b.nativeQueue.invalidate();
+    keyboard(false);forgetPages();manual=true;automaticFallback=false;returning=false;goal=leaving=0;pendingPlay="";navPending(false);
+    d.fit();d.render();
+  }
+  void resumeCar(){
+    if(!manual)return;
+    keyboard(false);manual=false;fingerprint="";active=mode!=0;unknownSince=0;after=0;
+    returning=true;returnSteps=0;lastReturnPage="";returnUntil=SystemClock.uptimeMillis()+4500;
+    d.fit();d.render();schedule(80);
+  }
+  void restorePage(Page p,long now){
+    if(now>=returnUntil || returnSteps>=6){
+      returning=false;nativePage();d.b.toast("请先返回飞牛首页，再点「返回车机」");return;
+    }
+    String key=p.key();if(key.isEmpty()||key.equals(lastReturnPage))return;
+    Entry back=p.tabs()?p.action("首页"):p.back();
+    if(back!=null && surface.doAction(back,AccessibilityNodeInfo.ACTION_CLICK)){
+      lastReturnPage=key;returnSteps++;after=now+220;
+    }
+  }
   void open(int page){d.change(page);if(!d.full)d.toggle();}
+  void clearGrid(){
+    detailSlot=null;if(mode!=DETAIL)detailArt=null;
+    displayed.clear();artSlots.clear();panorama=null;
+    if(playingMark.getParent()!=null)((ViewGroup)playingMark.getParent()).removeView(playingMark);
+    if(liveCover.getParent()!=null)((ViewGroup)liveCover.getParent()).removeView(liveCover);
+    liveCover.animate().cancel();liveCover.setTag(null);liveCover.setImageDrawable(null);
+  }
   void playState(){
     if(song==null)return;
     boolean ready=!d.b.title.isEmpty();
+    TextView activeName=null;int matches=0;
     for(Map.Entry<TextView,Entry> row:displayed.entrySet()){
       Entry e=row.getValue();boolean highlight=ready && d.b.title.equals(e.title()) && (d.b.artist.isEmpty()||e.sub().contains(d.b.artist));
+      if(mode==SEARCH && artSlots.containsKey(row.getKey())){
+        View cell=(View)artSlots.get(row.getKey()).getParent();
+        if(cell!=null && cell.isSelected()!=highlight){
+          cell.setSelected(highlight);cell.setBackground(highlight?d.glass.surface(16,true):d.ripple(0,12));
+        }
+      }
+      if(highlight){activeName=row.getKey();matches++;}
       int color=highlight?ACCENT:INK;if(row.getKey().getCurrentTextColor()!=color)row.getKey().setTextColor(color);
     }
-    song.setText(ready?d.b.title:"飞牛音乐");subtitle();
-    if(d.b.art!=null&&!d.b.art.isRecycled())thumb.setImageBitmap(d.b.art);else thumb.setImageDrawable(d.sky.getDrawable());
+    FrameLayout slot=matches==1?artSlots.get(activeName):null;
+    LinearLayout cell=slot==null?null:(LinearLayout)slot.getParent();
+    if(playingMark.getParent()!=cell){
+      if(playingMark.getParent()!=null)((ViewGroup)playingMark.getParent()).removeView(playingMark);
+      if(cell!=null){LinearLayout.LayoutParams mark=box(21,22);mark.leftMargin=u(10);cell.addView(playingMark,1,mark);}
+    }
+    playingMark.setVisibility(d.b.playing()?VISIBLE:GONE);
+    if(cell!=null)playingMark.invalidate();
+    if(d.b.art==null || d.b.art.isRecycled())slot=null;
+    if(liveCover.getParent()!=slot){
+      if(liveCover.getParent()!=null)((ViewGroup)liveCover.getParent()).removeView(liveCover);
+      if(slot!=null)slot.addView(liveCover,d.fill());
+    }
+    Bitmap image=slot==null?null:d.b.art;
+    if(liveCover.getTag()!=image){liveCover.setTag(image);liveCover.setImageBitmap(image);if(image!=null)d.glass.enter(liveCover,0,190);}
+    String title=ready?d.b.title:"飞牛音乐";
+    if(!title.contentEquals(song.getText())){song.setText(title);d.glass.enter(song,5,210);}subtitle();
+    if(thumbArt!=d.b.art || thumb.getDrawable()==null){
+      thumbArt=d.b.art;
+      if(thumbArt!=null && !thumbArt.isRecycled())thumb.setImageBitmap(thumbArt);
+      else if(d.sky.getDrawable() instanceof BitmapDrawable)thumb.setImageBitmap(((BitmapDrawable)d.sky.getDrawable()).getBitmap());
+      d.glass.enter(thumb,0,230);
+    }
     for(int i=1;i<=3;i++){bar.getChildAt(i).setEnabled(ready&&d.b.controls!=null);bar.getChildAt(i).setAlpha(ready?1:.45f);}
-    play.setContentDescription(d.b.playing()?"暂停":"继续播放");play.invalidate();progress(d.b.position());
+    play.setContentDescription(d.b.pauseAvailable()?"暂停":"继续播放");play.invalidate();progress(d.b.position());
     if(!d.full && !manual)d.header.setVisibility(ready||(!active && mode!=0)?VISIBLE:INVISIBLE);
     if(!ready && !active && mode!=0 && !d.full)d.hint.setText("可在左侧继续操作，返回曲库后恢复横屏");
   }
@@ -189,21 +306,60 @@ final class Cockpit extends FrameLayout {
   void progress(long p){meter.setProgress(d.b.length>0?(int)(p*10000/d.b.length):0);}
   void go(int dest){
     if(dest==goal)return;
+    d.b.cancelStart();
+    if(d.b.queueBusy())d.b.nativeQueue.cancel();
     if(mode==dest && goal==0 && leaving==0){if(dest==SEARCH){query.requestFocus();keyboard(true);}return;}
-    if(mode==SEARCH || preview==SEARCH)keyboard(false);
+    cancelDismiss();if(mode==SEARCH || preview==SEARCH)keyboard(false);
     discardPreview();goal=dest;steps=0;after=0;pendingPlay="";goalDeadline=SystemClock.uptimeMillis()+12000;
     selectTab(dest);previewTab(dest);navPending(true);schedule(0);
   }
   public boolean onInterceptTouchEvent(MotionEvent ev){
+    if(ev.getActionMasked()==MotionEvent.ACTION_DOWN){
+      ++d.b.searchSerial;
+      if(d.b.searching())d.b.cancelVoice();
+    }
     return preview==0 && (goal!=0 || leaving!=0) && ev.getX()>=rail.getRight() && ev.getY()<bar.getTop();
   }
   boolean tap(Entry e){
+    pendingPlay="";d.b.cancelVoice();d.b.cancelStart();
     if(preview!=0 && goal!=0){if(e!=null && !e.label.isEmpty()){queuedLabel=e.label;queuedTap=true;}return false;}
     return hostTap(e);
   }
+  void voiceTap(Entry e,com.cvencent.fnmusic.zeekr.car.playback.RequestMatch req){
+    voiceTap(e,req,null);
+  }
+  void voiceTap(Entry e,com.cvencent.fnmusic.zeekr.car.playback.RequestMatch req,Entry first){
+    int page=mode;
+    d.b.beforePlay(()->{
+      if(!d.b.pending(req))return;
+      if(first!=null){
+        try{
+          Page fresh=surface.snapshot();ArrayList<Entry> rows=tracks(fresh);
+          if(identify(fresh)!=page || rows.isEmpty() || !first.label.equals(rows.get(0).label)){
+            d.b.endRequest(req,"曲库列表已更新，请重新点歌");return;
+          }
+        }catch(ReflectiveOperationException | RuntimeException unavailable){d.b.endRequest(req,"未能核对曲库列表");return;}
+      }
+      if(readyForVoice() && mode==page && !manual && isShown() && dispatchTap(e,true)){
+        if(first==null)d.b.dispatched(req);else d.b.playlistDispatched(req,first.title());
+      }else d.b.endRequest(req,"选歌结果已变化，请重新搜索");
+    });
+  }
   boolean hostTap(Entry e){
+    if(e==null)return false;
+    boolean playRequest=e.label.matches("播放|播放全部|随机|漫游") || (mode!=SETS && e.label.contains("\n") && !e.sub().matches("\\d+\\s*首.*"));
+    if(!playRequest)return dispatchTap(e,false);
+    int page=mode,serial=d.b.searchSerial;
+    d.b.beforePlay(()->{
+      if(d.b.screen==d && page==mode && !manual && goal==0 && serial==d.b.searchSerial && isShown())dispatchTap(e,true);
+    });
+    return true;
+  }
+  boolean dispatchTap(Entry e,boolean playRequest){
     if(!surface.doAction(e,AccessibilityNodeInfo.ACTION_CLICK)){goal=0;d.b.toast("页面已更新，请重新选择");fingerprint="";return false;}
-    after=SystemClock.uptimeMillis()+32;fastUntil=after+550;schedule(32);return true;
+    if(playRequest && d.b.nativeQueue!=null)d.b.nativeQueue.invalidate();
+    unknownSince=0;after=SystemClock.uptimeMillis()+32;fastUntil=after+550;
+    transitionUntil=after+5500;schedule(32);return true;
   }
   void back(){if(leaving!=0)return;goal=0;pendingPlay="";pop();}
   void pop(){
@@ -236,20 +392,29 @@ final class Cockpit extends FrameLayout {
     if(p.albums())return SETS;
     if(!p.tabs() && requested.equals("最近播放") && (p.has("最近播放") || p.has("批量选择") || !tracks(p).isEmpty()))return TRACKS;
     if(!p.tabs() && p.has("播放") && p.has("随机") && (p.has("更多")||p.has("批量选择")||!requested.isEmpty()))return DETAIL;
-    if(!p.tabs() && (p.has("全部歌曲")||p.has("最近播放")||p.has("收藏")) && (p.has("排序")||p.has("批量选择")||!tracks(p).isEmpty()))return TRACKS;
+    if(!p.tabs() && (p.has("全部歌曲")||p.has("最近播放")||p.has("收藏")||p.has("已下载")) && (p.has("排序")||p.has("批量选择")||!tracks(p).isEmpty()))return TRACKS;
+    if(!p.tabs() && requested.matches("全部歌曲|最近播放|收藏|已下载") && p.back()!=null && !tracks(p).isEmpty())return TRACKS;
     if(!p.tabs() && p.has("批量选择") && !tracks(p).isEmpty() && (mode==DETAIL||mode==TRACKS))return mode;
     return 0;
   }
   void sync()throws ReflectiveOperationException{
     long now=SystemClock.uptimeMillis();if(now<after)return;
     Page p=surface.snapshot();int next=identify(p);
-    if(p.editors>1){if(active||manual||mode!=0){active=false;manual=false;mode=goal=leaving=0;clearHistory();forgetPages();displayed.clear();requested=detail=count=fingerprint=submitted=pendingPlay="";query.setText("");current=new Page();header.removeAllViews();content.removeAllViews();show();}return;}
-    if(manual)return;
-    current=p;
+    if(manual){
+      if(!automaticFallback || (next==0 && p.editors<=1))return;
+      manual=automaticFallback=false;unknownSince=0;fingerprint="";d.fit();
+    }
+    if(p.editors>1){if(active||mode!=0){active=false;returning=false;mode=goal=leaving=0;clearHistory();forgetPages();clearGrid();requested=detail=count=fingerprint=submitted=pendingPlay="";query.setText("");current=new Page();header.removeAllViews();content.removeAllViews();show();}return;}
+    if(returning && next==0){restorePage(p,now);return;}
+    returning=false;current=p;
     if(leaving!=0){
       if(now>=routeDeadline){
+        // The search editor can arrive after the keyboard. Do not abandon an active
+        // request or tap a second time while Flutter is still replacing the old page.
+        boolean awaitingSearch=goal==SEARCH && d.b.searching();
+        if(awaitingSearch && (next==0 || next==leaving) && now<goalDeadline)return;
         goal=leaving=0;fingerprint="";discardPreview();navPending(false);
-        if(next==0){nativePage();return;}
+        if(next==0){if(awaitingSearch)fallback();else nativePage();return;}
       }else{
         if(next==0 || next==leaving){candidate=0;return;}
         // Only an intermediate hop needs confirmation before another host action.
@@ -261,21 +426,19 @@ final class Cockpit extends FrameLayout {
       }
     }
     if(goal!=0){pendingPlay="";route(p,next);if(goal!=0 || manual)return;}
-    if(!pendingPlay.isEmpty()){
-      boolean playable=next==DETAIL || (next==TRACKS && requested.equals("最近播放"));
-      if(playable && p.action(pendingPlay)!=null){String op=pendingPlay;pendingPlay="";tap(p.action(op));return;}
-      if(!playable || ++restoreSteps>30 || !surface.doAction(p.scroll,AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)){
-        pendingPlay="";d.b.toast("请返回歌单顶部播放");
-      }else{after=now+480;return;}
-    }
+    if(!pendingPlay.isEmpty() && restoreCollection(p,next,now))return;
     if(next==0){
       if(unknownSince==0)unknownSince=now;
-      if(now-unknownSince>640 && active){active=false;fingerprint="";show();playState();}
+      if(active && now-unknownSince>900 && now>transitionUntil){fingerprint="";fallback();}
+      else if(active && now-unknownSince>140)loading.setVisibility(VISIBLE);
       return;
     }
     unknownSince=0;
     String key=next+"/"+p.key();if(key.equals(fingerprint)&&active)return;
-    boolean changed=mode!=next;mode=next;active=true;fingerprint=key;
+    boolean changed=mode!=next;
+    if(changed){fromSets=mode==SETS && next==DETAIL;firstLabel="";}
+    mode=next;active=true;fingerprint=key;
+    if(mode!=DETAIL || changed)detailArt=null;
     if(mode!=DETAIL && mode!=TRACKS){detail="";count="";}
     if(changed)clearHistory();
     if(mode!=SEARCH && !submitted.isEmpty()){query.setText("");submitted="";}
@@ -291,12 +454,13 @@ final class Cockpit extends FrameLayout {
     for(int i=0;i<nav.length;i++){
       boolean on=i+1==selected;LinearLayout item=(LinearLayout)nav[i];item.setSelected(on);
       ((TextView)item.getChildAt(1)).setTextColor(on?ACCENT:DIM);item.getChildAt(0).invalidate();
-      item.setBackground(d.ripple(on?0xff39242f:0,18));
+      item.setBackground(on?d.glass.surface(21,true):d.ripple(0,21));
     }
   }
   void drawPage(Page p){
     selectTab(mode);
-    content.removeAllViews();displayed.clear();
+    if(drawnMode!=mode){drawnMode=mode;d.glass.enter(content,12,210);}
+    content.removeAllViews();clearGrid();
     if(mode==SEARCH){
       if(searchBar.getParent()==null){
         header.removeAllViews();header.addView(searchBar,line(54));
@@ -312,45 +476,241 @@ final class Cockpit extends FrameLayout {
     heading.setPadding(mode>=DETAIL?u(20):0,0,0,0);
     if(mode==TRACKS && requested.equals("最近播放")){
       for(String name:new String[]{"播放","随机"}){
-        Entry e=p.action(name);
-        header.addView(action(name.equals("播放")?"播放全部":name,v->{if(e!=null)tap(e);else{pendingPlay=name;restoreSteps=0;schedule(0);}},name.equals("播放")),box(110,50));
+        header.addView(action(name.equals("播放")?"播放全部":name,v->playCollection(name),name.equals("播放")),box(110,50));
       }
     }
     if(mode==HOME||mode==LIB){header.addView(action("搜索歌曲、歌手、歌单",v->go(SEARCH),false),box(254,52));}
-    else header.addView(action("更多操作",v->nativePage(),false),box(118,50));
+    else header.addView(action("更多操作",v->more(),false),box(118,50));
     if(mode==HOME)home(p);else if(mode==LIB)library(p);else if(mode==SETS)sets(p);else results(p);
     invalidate();
   }
   void focusSearch(){
-    if((preview==0?mode:preview)!=SEARCH || !isShown() || !submitted.isEmpty() || !queuedQuery.isEmpty() || query.hasFocus())return;
+    if((preview==0?mode:preview)!=SEARCH || !isShown() || !submitted.isEmpty() || !queuedQuery.isEmpty() || query.hasFocus() || d.b.searching())return;
     query.requestFocus();keyboard(true);
   }
+  private Runnable dismissInput;
+  private int editSerial;
+  private void cancelDismiss(){
+    editSerial++;
+    if(dismissInput!=null){removeCallbacks(dismissInput);dismissInput=null;}
+  }
+  private void hideAfterSubmission(String term,int serial){
+    if(serial!=editSerial)return;
+    if(dismissInput!=null)removeCallbacks(dismissInput);
+    // The hidden host editor can request the IME again on its next Flutter frame.
+    dismissInput=new Runnable(){
+      int attempts;
+      public void run(){
+        if(this!=dismissInput || serial!=editSerial || !isShown() || manual || mode!=SEARCH || !term.equals(query.getText().toString().trim()))return;
+        keyboard(false);
+        if(Build.VERSION.SDK_INT>=30 && getWindowInsetsController()!=null)getWindowInsetsController().hide(WindowInsets.Type.ime());
+        if(++attempts<3)postDelayed(this,attempts==1?150:320);else dismissInput=null;
+      }
+    };
+    dismissInput.run();
+  }
   void keyboard(boolean show){
+    if(show)cancelDismiss();
     android.view.inputmethod.InputMethodManager imm=(android.view.inputmethod.InputMethodManager)getContext().getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
     if(show)imm.showSoftInput(query,0);else imm.hideSoftInputFromWindow(getWindowToken(),0);
   }
+  int voiceSerial;
+  // Never treat a playlist name as a fuzzy song query. Match one visible card, then
+  // verify the actual detail heading and first track again after the source grant.
+  private void namedPlaylist(com.cvencent.fnmusic.zeekr.car.playback.RequestMatch req,boolean browse,int serial){
+    go(SETS);
+    long deadline=SystemClock.uptimeMillis()+16000;
+    d.root.post(new Runnable(){
+      boolean opened;
+      long loaded;
+      public void run(){
+        if(serial!=voiceSerial || !d.b.pending(req))return;
+        long now=SystemClock.uptimeMillis();
+        if(now>=deadline || manual || !isAttachedToWindow()){
+          d.b.endRequest(req,"未能确认指定歌单，请在飞牛音乐中查看");return;
+        }
+        if(goal==0 && leaving==0 && active && isShown() && d.host.hasWindowFocus()){
+          if(!opened && mode==SETS){
+            Entry found=null;
+            for(Entry e:current.items){
+              if(!e.tap() || e.rect.height()<=d.dp(82) || !req.playlist.equals(e.title()) || e.label.equals("新建歌单"))continue;
+              if(found!=null){d.b.endRequest(req,"存在同名歌单，请手动选择");return;}
+              found=e;
+            }
+            if(found!=null){
+              requested=req.playlist;
+              if(!dispatchTap(found,false)){d.b.endRequest(req,"歌单已更新，请重新选择");return;}
+              opened=true;
+            }else if(loaded==0)loaded=now;
+            else if(now-loaded>=2000){d.b.endRequest(req,"当前页面未找到指定歌单");return;}
+          }else if(opened && mode==DETAIL && req.playlist.equals(detail) && current.has(req.playlist)){
+            if(browse){d.b.endRequest(req,"已打开歌单"+detail);return;}
+            Entry play=current.collectionAction("播放");
+            ArrayList<Entry> rows=tracks(current);
+            if(play!=null && !rows.isEmpty()){
+              Entry first=rows.get(0);
+              d.b.beforePlay(()->{
+                if(!d.b.pending(req))return;
+                if(serial==voiceSerial && d.b.screen==d && !manual && mode==DETAIL && goal==0 && leaving==0 && isShown() && d.host.hasWindowFocus()){
+                  try{
+                    Page page=surface.snapshot();Entry button=page.collectionAction("播放");
+                    ArrayList<Entry> fresh=tracks(page);
+                    if(page.has(req.playlist) && button!=null && button.id==play.id && !fresh.isEmpty() && first.label.equals(fresh.get(0).label) && dispatchTap(button,true)){
+                      d.b.playlistDispatched(req,first.title());return;
+                    }
+                  }catch(ReflectiveOperationException|RuntimeException ignored){}
+                }
+                d.b.endRequest(req,"歌单已变化，请重新选择");
+              });
+              return;
+            }
+          }
+        }
+        d.root.postDelayed(this,160);
+      }
+    });
+  }
+  boolean readyForVoice(){
+    return d.b.screen==d && d.b.overlay.foreground && isAttachedToWindow() && getWindowVisibility()==VISIBLE &&
+        !d.host.isFinishing() && !d.host.isDestroyed() && d.host.hasWindowFocus() &&
+        active && !small && !disabled && goal==0 && leaving==0;
+  }
+  void voice(com.cvencent.fnmusic.zeekr.car.playback.RequestMatch req,String group,boolean browse){
+    if(d.full)d.toggle();
+    if(manual)resumeCar();
+    int serial=++voiceSerial;
+    if(!req.playlist.isEmpty()){namedPlaylist(req,browse,serial);return;}
+    int dest=group.isEmpty()?SEARCH:LIB;
+    go(dest);
+    long deadline=SystemClock.uptimeMillis()+com.cvencent.fnmusic.zeekr.car.media.CarMediaLink.SEARCH_TIMEOUT-(req.listOnly?1200:6000);
+    d.root.postDelayed(new Runnable(){
+      boolean submittedVoice,retried,waitingInput;long waitUntil;
+      int inputAttempt,inputSerial;
+      String previousResults;
+      String resultKey(Page page){StringBuilder key=new StringBuilder();for(Entry row:tracks(page))key.append(row.label).append('\u0001');return key.toString();}
+      public void run(){
+        if(serial!=voiceSerial || !d.b.pending(req) || !isAttachedToWindow())return;
+        if(manual){d.b.endRequest(req,group.isEmpty()?"请在飞牛原页继续搜索":"请在「"+group+"」中手动选择歌曲");return;}
+        long now=SystemClock.uptimeMillis();
+        if(now>=deadline){d.b.endRequest(req,"搜索超时，尚未确认匹配歌曲");return;}
+        if(readyForVoice() && isShown()){
+          if(!submittedVoice && mode==dest){
+            if(group.isEmpty()){
+              String term=req.keyword();
+              if(previousResults==null)previousResults=term.equals(submitted)?"":resultKey(current);
+              // Search-as-you-type can populate the official list before the IME acknowledges
+              // submission. Observe it independently and bind results to the actual host editor.
+              if(inputAttempt>0 && !term.contentEquals(query.getText())){d.b.endRequest(req,"搜索词已更改");return;}
+              if(inputAttempt>0 && surface.hasQuery(current,term) && !previousResults.equals(resultKey(current))){
+                VoiceChoices matching=new VoiceChoices(Cockpit.this,req,tracks(current));
+                if(!matching.items.isEmpty()){
+                  waitingInput=false;submittedVoice=true;submitted=term;waitUntil=now;hideAfterSubmission(term,inputSerial);
+                  if(browse){d.b.endRequest(req,"已打开搜索");return;}
+                  d.root.post(this);return;
+                }
+              }
+              if(!waitingInput && inputAttempt<2){
+                if(inputAttempt==0){cancelDismiss();inputSerial=editSerial;}
+                int attempt=++inputAttempt;
+                if(!term.contentEquals(query.getText()))query.setText(term);
+                keyboard(false);
+                waitingInput=surface.search(term,()->waitingInput && attempt==inputAttempt && serial==voiceSerial && d.b.pending(req) && mode==SEARCH && goal==0 && term.contentEquals(query.getText()),ok->{
+                  waitingInput=false;
+                  if(ok){submitted=term;hideAfterSubmission(term,inputSerial);fingerprint="";schedule(60);submittedVoice=true;waitUntil=SystemClock.uptimeMillis()+200;
+                    if(browse)d.b.endRequest(req,"已打开搜索");}
+                });
+                if(!waitingInput)inputAttempt--;
+              }
+              d.root.postDelayed(this,150);return;
+            }else{
+              Entry item=current.action(group);if(item==null || !hostTap(item)){d.b.endRequest(req,"曲库暂时没有这个分类");return;}
+              requested=group;
+            }
+            submittedVoice=true;waitUntil=now+600;
+            if(browse){d.b.endRequest(req,"已打开搜索");return;}
+          }else if(submittedVoice && now>=waitUntil){
+            if(group.isEmpty() && (mode!=SEARCH || !query.getText().toString().equals(req.keyword())))return;
+            Page resultsPage=current;
+            if(group.isEmpty()){
+              // Read the host directly. Its accessibility tree can already be current while the
+              // landscape list still awaits its next render on the UI thread.
+              try{resultsPage=surface.snapshot();}catch(ReflectiveOperationException|RuntimeException ignored){resultsPage=null;}
+              if(resultsPage==null || !surface.hasQuery(resultsPage,req.keyword())){d.root.postDelayed(this,150);return;}
+              String results=resultKey(resultsPage);
+              if(results.isEmpty() || previousResults.equals(results)){
+                if(!retried && now-waitUntil>=2000){retried=true;submittedVoice=false;EventLog.log("搜索","结果尚未更新，重新提交一次");}
+                d.root.postDelayed(this,150);return;
+              }
+            }
+            if(!group.isEmpty()){
+              if((mode==TRACKS || mode==DETAIL) && requested.equals(group)){
+                ArrayList<Entry> rows=tracks(resultsPage);
+                if(!rows.isEmpty()){
+                  Entry first=rows.get(0),playAll=resultsPage.collectionAction("播放");
+                  voiceTap(playAll==null?first:playAll,req,first);return;
+                }
+              }
+              if(now-waitUntil>=4000){d.b.endRequest(req,"未在「"+group+"」中找到可播放的歌曲");return;}
+            }else{
+              ArrayList<Entry> rows=tracks(resultsPage);
+              if(req.ticket!=0){
+                VoiceChoices choices=new VoiceChoices(Cockpit.this,req,rows);
+                if(choices.items.size()>1 || ((req.listOnly || req.albumSearch()) && !choices.items.isEmpty())){
+                  d.b.offer(req,choices);return;
+                }
+                if(req.albumSearch() && !rows.isEmpty() && now-waitUntil>1200){
+                  d.b.endRequest(req,"专辑结果与指定歌手不匹配，请在曲库中确认");return;
+                }
+              }
+              for(Entry entry:rows){
+                VoiceChoices.Row row=new VoiceChoices.Row(entry);
+                if(req.accepts(row.title,row.artist,row.album)){voiceTap(entry,req);return;}
+              }
+            }
+          }
+        }
+        d.root.postDelayed(this,180);
+      }
+    },180);
+  }
   void submit(){
+    voiceSerial++;d.b.cancelVoice();
     String q=query.getText().toString().trim();if(q.isEmpty()){d.b.toast("请输入关键词");return;}
     if(preview==SEARCH){queuedQuery=q;keyboard(false);return;}
-    if(!surface.search(q)){nativePage();d.b.toast("请在飞牛搜索框确认搜索");return;}
-    submitted=q;keyboard(false);after=SystemClock.uptimeMillis()+60;fastUntil=after+650;fingerprint="";schedule(60);
+    cancelDismiss();int serial=editSerial;keyboard(false);
+    if(!surface.search(q,()->!manual && mode==SEARCH && goal==0 && q.equals(query.getText().toString().trim()),ok->{
+      if(!ok){d.b.toast("搜索框未就绪，请重新搜索");return;}
+      submitted=q;hideAfterSubmission(q,serial);after=SystemClock.uptimeMillis()+60;fastUntil=after+650;fingerprint="";schedule(60);
+    }))d.b.toast("搜索框未就绪，请重新搜索");
   }
-  TextView action(String label,OnClickListener click,boolean hot){TextView t=d.button(label,click);t.setBackground(d.ripple(hot?RED:PANEL,30));font(t,17);return t;}
+  TextView action(String label,OnClickListener click,boolean hot){TextView t=d.button(label,click);t.setBackground(hot?d.ripple(INK,30):d.glass.surface(30,false));if(hot){t.setTextColor(NIGHT);t.setTypeface(Typeface.DEFAULT_BOLD);}font(t,17);return t;}
   LinearLayout section(){LinearLayout col=d.col();content.addView(col,d.fill());return col;}
   ScrollView scroll(){ScrollView sc=new ScrollView(getContext());sc.setVerticalScrollBarEnabled(false);sc.setFillViewport(true);return sc;}
   void home(Page p){
     LinearLayout col=section();LinearLayout top=d.row();col.addView(top,new LinearLayout.LayoutParams(-1,Math.max(u(96),Math.round(hh*.43f))));
-    FrameLayout art=new FrameLayout(getContext());art.setBackground(d.round(PANEL,20));art.setClipToOutline(true);top.addView(art,new LinearLayout.LayoutParams(0,-1,1.8f));
-    ImageView image=new ImageView(getContext());image.setScaleType(ImageView.ScaleType.CENTER_CROP);image.setImageDrawable(d.sky.getDrawable());art.addView(image,d.fill());
-    View mask=new View(getContext());mask.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,new int[]{0xed190e1c,0x661a101b,0x08100a12}));art.addView(mask,d.fill());
-    LinearLayout poster=d.col();poster.setGravity(Gravity.CENTER_VERTICAL);poster.setPadding(u(28),0,u(12),0);art.addView(poster,d.fill());
-    if(hh>=u(385)){TextView mark=text("FN MUSIC   /   DRIVE",13,INK);mark.setLetterSpacing(.14f);poster.addView(mark,line(32));}
-    TextView title=text("一路好音乐",hh<u(380)?25:38,INK);title.setTypeface(Typeface.DEFAULT_BOLD);poster.addView(title,wrap());
-    Entry roam=p.action("漫游");TextView cta=text(roam==null?"打开曲库   ›":"开始漫游   ›",17,ACCENT);poster.addView(cta,line(43));art.setOnClickListener(v->{if(roam==null)go(LIB);else tap(roam);});
-    LinearLayout side=d.col();side.setPadding(u(16),0,0,0);top.addView(side,d.weight());
+    FrameLayout art=new FrameLayout(getContext());art.setBackground(d.round(PANEL,26));art.setClipToOutline(true);top.addView(art,d.weight());
+    panorama=new ImageView(getContext());panorama.setScaleType(ImageView.ScaleType.CENTER_CROP);
+    if(d.sky.getDrawable() instanceof BitmapDrawable)panorama.setImageBitmap(((BitmapDrawable)d.sky.getDrawable()).getBitmap());
+    art.addView(panorama,d.fill());
+    View mask=new View(getContext());mask.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,new int[]{0xe017101d,0x3a1a101b,0x07100a12}));art.addView(mask,d.fill());
+    boolean dense=hh<u(390);int gap=u(dense?7:16),sideWidth=Math.min(ww/2,Math.max(u(198),Math.round(ww*.235f)));
+    LinearLayout poster=d.col();poster.setGravity(Gravity.CENTER_VERTICAL);poster.setPadding(u(dense?20:34),0,u(8),0);
+    art.addView(poster,new LayoutParams(ww-sideWidth-gap,-1));
+    if(!dense && hh>=u(440)){TextView mark=text("FN MUSIC   /   DRIVE",13,INK);mark.setLetterSpacing(.16f);poster.addView(mark,line(30));}
+    TextView title=text("一路好音乐",dense?25:42,INK);title.setTypeface(Typeface.DEFAULT_BOLD);poster.addView(title,wrap());
+    Entry roam=p.action("漫游");TextView cta=text(roam==null?"打开曲库  ›":"开始漫游  ›",17,NIGHT);
+    cta.setGravity(Gravity.CENTER);cta.setTypeface(Typeface.DEFAULT_BOLD);cta.setBackground(d.round(INK,26));
+    LinearLayout.LayoutParams action=box(138,dense?39:48);action.topMargin=u(dense?5:14);poster.addView(cta,action);
+    poster.setOnClickListener(v->{if(roam==null)go(LIB);else tap(roam);});d.glass.press(poster);
+    LinearLayout side=d.col();int height=Math.max(u(96),Math.round(hh*.43f));
+    art.addView(side,new LayoutParams(sideWidth,Math.min(u(182),height-gap*2),Gravity.END|Gravity.CENTER_VERTICAL));
+    side.setPadding(0,0,gap,0);
     for(String name:new String[]{"收藏","最近播放"}){
-      Entry e=p.action(name);TextView t=text((name.equals("收藏")?"我的收藏":name)+"     ›",20,INK);t.setPadding(u(22),0,0,0);t.setBackground(d.ripple(name.equals("收藏")?0xff502635:0xff293041,16));
-      t.setOnClickListener(v->{if(e==null)go(LIB);else{requested=name;tap(e);}});side.addView(t,new LinearLayout.LayoutParams(-1,0,1));if(name.equals("收藏"))side.addView(new View(getContext()),line(12));
+      boolean heart=name.equals("收藏");Entry e=p.action(name);LinearLayout tile=d.row();tile.setPadding(u(16),0,u(5),0);
+      tile.setBackground(d.glass.shortcut(panorama,tile));tile.setForeground(d.ripple(0,18));tile.addView(new Icon(heart?11:12),box(24,24));
+      TextView t=text((heart?"我的收藏":name)+"     ›",18,INK);t.setPadding(u(12),0,0,0);tile.addView(t,d.weight());
+      tile.setOnClickListener(v->{if(e==null)go(LIB);else{requested=name;tap(e);}});d.glass.press(tile);
+      side.addView(tile,new LinearLayout.LayoutParams(-1,0,1));if(heart)side.addView(new View(getContext()),line(dense?6:12));
     }
     ArrayList<Entry> rows=recent(tracks(p),false);
     TextView recent=text(p.has("最近播放")&&rows.size()>0?"最近播放":"最近添加",22,INK);recent.setTypeface(Typeface.DEFAULT_BOLD);col.addView(recent,line(hh<u(380)?42:64));
@@ -364,7 +724,7 @@ final class Cockpit extends FrameLayout {
     LinearLayout row=null;int columns=ww>u(620)?3:2;
     for(int i=0;i<entries.size();i++){
       if(i%columns==0){row=d.row();col.addView(row,new LinearLayout.LayoutParams(-1,Math.max(u(86),hh/((entries.size()+columns-1)/columns))));}
-      Entry e=entries.get(i);LinearLayout cell=d.row();cell.setPadding(u(19),0,u(8),0);cell.setBackground(d.ripple(i==0?0xff502635:PANEL,17));
+      Entry e=entries.get(i);LinearLayout cell=d.row();cell.setPadding(u(19),0,u(8),0);cell.setBackground(d.glass.surface(20,i==0));d.glass.press(cell);
       cell.addView(new Icon(5+i),box(34,34));TextView t=text(e.label,20,INK);t.setPadding(u(16),0,0,0);cell.addView(t,d.weight());
       cell.setOnClickListener(v->{requested=e.label;tap(e);});LinearLayout.LayoutParams lp=d.weight();lp.setMargins(0,u(6),u(14),u(6));row.addView(cell,lp);
     }
@@ -405,9 +765,80 @@ final class Cockpit extends FrameLayout {
     if(rows.isEmpty())col.addView(action("查看或新建歌单",v->nativePage(),false),line(60));
     else grid(col,rows,ww>u(800)?4:2,true,p.scroll);
   }
+  void playCollection(String name){
+    d.b.cancelVoice();d.b.cancelStart();
+    restoreMode=mode;restoreTitle=mode==DETAIL?detail:"";
+    restoreDeadline=SystemClock.uptimeMillis()+18000;
+    restoreFrame="";pendingPlay=name;restoreSteps=restorePhase=0;schedule(0);
+  }
+  private boolean sameFirst(Page p){
+    if(firstLabel.isEmpty())return true;
+    ArrayList<Entry> rows=tracks(p);
+    return !rows.isEmpty() && firstLabel.equals(rows.get(0).label);
+  }
+  private boolean restoreCollection(Page p,int next,long now){
+    boolean reopening=restorePhase!=0 && next==SETS;
+    if(now>=restoreDeadline || restoreSteps>=30 || (next!=0 && next!=restoreMode && !reopening)){
+      EventLog.log("歌单","未确认顶部操作，翻页 "+restoreSteps+" 次");
+      pendingPlay="";d.b.toast("请返回歌单顶部播放");return false;
+    }
+    // During a fling Flutter can expose neither direction for one frame, or a
+    // clipped header that disappears on the next frame. Never use the footer.
+    fastUntil=now+500;after=now+100;
+    if(next==0 || p.has("对话框")){restoreFrame="";return true;}
+    if(restorePhase==1){
+      if(next!=SETS)return true;
+      Entry card=null;
+      for(Entry e:p.items){
+        if(!e.tap() || e.rect.height()<=d.dp(82) || !restoreTitle.equals(e.title()) || e.label.equals("新建歌单"))continue;
+        if(card!=null){pendingPlay="";d.b.toast("存在同名歌单，请手动选择");return false;}
+        card=e;
+      }
+      if(card==null)return true;
+      if(!dispatchTap(card,false)){pendingPlay="";return false;}
+      restorePhase=2;restoreFrame="";after=now+280;return true;
+    }
+    if(reopening)return true;
+    Entry button=p.collectionAction(pendingPlay);
+    Entry scroll=p.scroll;
+    boolean back=scroll!=null && (scroll.actions&32)!=0;
+    boolean visible=button!=null && button.rect.top>=d.dp(48) && (restoreTitle.isEmpty() || p.has(restoreTitle));
+    String frame=(visible?button.id+"/"+button.rect.toShortString():"-")+"/"+(scroll==null?"":scroll.id+"/"+scroll.actions)+"/"+p.listOffset;
+    if(!frame.equals(restoreFrame)){restoreFrame=frame;restoreStable=now;return true;}
+    if(now-restoreStable<150)return true;
+    if(!visible || !sameFirst(p)){
+      // Some host lists acknowledge scroll-back without moving. Re-enter only
+      // from the known playlist route and never replay a cached node ID.
+      if(restorePhase==0 && fromSets && !restoreTitle.isEmpty() && !firstLabel.isEmpty() && p.back()!=null){
+        if(dispatchTap(p.back(),false)){
+          restorePhase=1;restoreFrame="";after=now+280;return true;
+        }
+      }
+      if(restorePhase==2)return true;
+      if(back && surface.doAction(scroll,AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)){
+        ++restoreSteps;restoreFrame="";after=now+350;
+      }
+      return true;
+    }
+    String operation=pendingPlay,expected=restoreTitle;int page=restoreMode;
+    pendingPlay="";
+    d.b.beforePlay(()->{
+      if(d.b.screen!=d || !isShown() || manual || mode!=page || goal!=0 || leaving!=0 || !d.host.hasWindowFocus())return;
+      try{
+        Page fresh=surface.snapshot();Entry action=fresh.collectionAction(operation);
+        if(identify(fresh)==page && action!=null && action.id==button.id && action.rect.equals(button.rect) &&
+            (expected.isEmpty() || fresh.has(expected)) && sameFirst(fresh)){
+          dispatchTap(action,true);return;
+        }
+      }catch(ReflectiveOperationException|RuntimeException ignored){}
+      d.b.toast("歌单已变化，请重新选择");
+    });
+    return true;
+  }
   void results(Page p){
     ArrayList<Entry> rows=tracks(p);LinearLayout row=d.row();content.addView(row,d.fill());
     if(mode==DETAIL){
+      if(firstLabel.isEmpty() && !rows.isEmpty() && p.collectionAction("播放")!=null)firstLabel=rows.get(0).label;
       Entry albumName=null;
       for(int i=0;i<p.items.size();i++){
         Entry e=p.items.get(i);if(e.label.matches("(共\\s*)?\\d+\\s*首.*")){
@@ -417,14 +848,16 @@ final class Cockpit extends FrameLayout {
       LinearLayout left=d.col();left.setGravity(Gravity.CENTER);int width=Math.min(ww/3,u(330));row.addView(left,new LinearLayout.LayoutParams(width,-1));
       int edge=Math.min(width-u(38),hh-u(163));if(edge>u(68)){
         FrameLayout art=sleeve(detail.isEmpty()?requested:detail,2);left.addView(art,new LinearLayout.LayoutParams(edge,edge));
-        if(albumName!=null && albumName.rect.top>d.dp(255)){
+        detailSlot=art;
+        if(detailArt!=null)showArtwork(art,detailArt,false);
+        else if(albumName!=null && albumName.rect.top>d.dp(255)){
           int side=Math.min(p.width/2,albumName.rect.top-d.dp(124));copyCover(albumName,art,(p.width-side)/2,albumName.rect.top-d.dp(18)-side,side,400);
         }
       }
       TextView name=text(detail.isEmpty()?requested:detail,24,INK);name.setGravity(Gravity.CENTER);name.setTypeface(Typeface.DEFAULT_BOLD);left.addView(name,line(48));
       if(!count.isEmpty()){TextView n=text(count,16,DIM);n.setGravity(Gravity.CENTER);left.addView(n,line(33));}
       LinearLayout transport=d.row();left.addView(transport,new LinearLayout.LayoutParams(width-u(14),u(60)));
-      for(String s:new String[]{"播放","随机"}){Entry e=p.action(s);TextView t=action(s.equals("播放")?"播放全部":s,v->{if(e!=null)tap(e);else{pendingPlay=s;restoreSteps=0;}},s.equals("播放"));LinearLayout.LayoutParams lp=d.weight();lp.setMargins(u(4),u(4),u(4),u(4));transport.addView(t,lp);}
+      for(String s:new String[]{"播放","随机"}){TextView t=action(s.equals("播放")?"播放全部":s,v->playCollection(s),s.equals("播放"));LinearLayout.LayoutParams lp=d.weight();lp.setMargins(u(4),u(4),u(4),u(4));transport.addView(t,lp);}
     }else if(mode==TRACKS){for(String s:new String[]{"全部歌曲","最近播放","收藏"})if(p.has(s))requested=s;heading.setText(requested);}
     boolean history=mode==TRACKS && requested.equals("最近播放");
     boolean repeated=false;
@@ -432,27 +865,47 @@ final class Cockpit extends FrameLayout {
     LinearLayout col=d.col();row.addView(col,d.weight());
     if(repeated){col.addView(text("本页歌曲已在前面显示",19,DIM),line(56));grid(col,rows,1,false,p.scroll);return;}
     if(mode==SEARCH){
-      LinearLayout filters=d.row();for(Entry e:p.items)if(e.tap()&&e.title().matches("单曲|歌曲|歌手|专辑|歌单|综合"))filters.addView(action(e.title(),v->tap(e),false),box(92,49));
-      if(filters.getChildCount()>0)col.addView(filters,line(58));
+      LinearLayout filters=d.row();
+      for(Entry e:p.items)if(e.tap() && e.title().matches("单曲|歌曲|歌手|专辑|歌单|综合")){
+        TextView category=action(e.title(),v->tap(e),false);
+        category.setSelected(e.selected);
+        if(e.selected){category.setBackground(d.glass.surface(24,true));category.setTextColor(ACCENT);}
+        LinearLayout.LayoutParams tab=box(92,48);tab.rightMargin=u(12);filters.addView(category,tab);
+      }
+      if(filters.getChildCount()>0){
+        android.widget.HorizontalScrollView strip=new android.widget.HorizontalScrollView(getContext());
+        strip.setHorizontalScrollBarEnabled(false);strip.addView(filters,new FrameLayout.LayoutParams(-2,-1));
+        col.addView(strip,line(64));
+      }
     }
     if(rows.isEmpty()){
       String message=mode==SEARCH?(submitted.isEmpty()?"输入关键词，搜索你的飞牛曲库":"暂无匹配结果，试试其他关键词"):"暂无可显示的歌曲";
       for(Entry e:p.items)if(e.label.contains("未找到")||e.label.contains("无结果")||e.label.contains("暂无")||e.label.contains("没有找到"))message=e.label;
       col.setGravity(Gravity.CENTER);TextView t=text(message,21,DIM);t.setGravity(Gravity.CENTER);col.addView(t,line(70));col.addView(action("查看飞牛原页",v->nativePage(),false),box(170,54));
-    }else grid(col,rows,mode==DETAIL||ww<u(670)?1:2,false,p.scroll);
+    }else{
+      int listWidth=ww-(mode==DETAIL?Math.min(ww/3,u(330)):0);
+      // The host may expose only two tracks below a tall playlist header.
+      boolean fitsSingle=(mode==SEARCH || mode==DETAIL) && rows.size()<=8 && rows.size()*u(80)<=hh-u(mode==DETAIL?58:122);
+      grid(col,rows,fitsSingle || listWidth<u(670)*d.fontPercent/100?1:2,false,p.scroll);
+    }
   }
   void grid(LinearLayout parent,List<Entry> rows,int columns,boolean albums,Entry scroll){
-    ScrollView sc=scroll();parent.addView(sc,new LinearLayout.LayoutParams(-1,0,1));LinearLayout col=d.col();sc.addView(col);LinearLayout row=null;
+    ScrollView sc=scroll();parent.addView(sc,new LinearLayout.LayoutParams(-1,0,1));LinearLayout col=d.col();col.setGravity(Gravity.TOP);sc.addView(col);LinearLayout row=null;
+    int height=u(77);
+    if(mode==SEARCH || mode==DETAIL){
+      int rowCount=Math.max(1,(rows.size()+columns-1)/columns);
+      height=Math.max(height,Math.min(u(mode==DETAIL?114:108),(hh-u(mode==DETAIL?58:122))/rowCount));
+    }
     for(int i=0;i<rows.size();i++){
-      if(i%columns==0){row=d.row();col.addView(row,new LinearLayout.LayoutParams(-1,albums?Math.min(ww/columns+u(72),u(335)):u(77)));}
-      Entry e=rows.get(i);LinearLayout cell=albums?d.col():d.row();cell.setGravity(albums?Gravity.CENTER:Gravity.CENTER_VERTICAL);cell.setBackground(d.ripple(0,12));cell.setFocusable(true);
+      if(i%columns==0){row=d.row();col.addView(row,new LinearLayout.LayoutParams(-1,albums?Math.min(ww/columns+u(72),u(335)):height));}
+      Entry e=rows.get(i);LinearLayout cell=albums?d.col():d.row();cell.setGravity(albums?Gravity.CENTER:Gravity.CENTER_VERTICAL);cell.setBackground(d.ripple(0,12));cell.setFocusable(true);d.glass.press(cell);
       cell.setPadding(u(5),u(6),u(12),u(6));boolean set=albums||e.sub().matches("\\d+\\s*首.*");
-      int edge=albums?Math.min(ww/columns-u(26),u(244)):u(56);
+      int edge=albums?Math.min(ww/columns-u(26),u(244)):mode==SEARCH?Math.min(u(76),height-u(21)):u(56);
       FrameLayout image=sleeve(e.title(),i);cell.addView(image,new LinearLayout.LayoutParams(edge,edge));
       if(!albums && !set)cover(e,image);
       else if(albums)playlistCover(e,image);
       LinearLayout meta=d.col();meta.setGravity(Gravity.CENTER_VERTICAL);meta.setPadding(albums?u(6):u(16),albums?u(7):0,0,0);cell.addView(meta,albums?new LinearLayout.LayoutParams(edge,u(66)):d.weight());
-      TextView name=text(e.title(),19,INK);if(!set)displayed.put(name,e);name.setTypeface(Typeface.DEFAULT_BOLD);meta.addView(name,line(29));meta.addView(text(e.sub(),15,DIM),line(24));
+      TextView name=text(e.title(),19,INK);if(!set){displayed.put(name,e);artSlots.put(name,image);}name.setTypeface(Typeface.DEFAULT_BOLD);meta.addView(name,line(29));meta.addView(text(e.sub(),15,DIM),line(24));
       cell.setOnClickListener(v->{if(set)requested=e.title();tap(e);});row.addView(cell,d.weight());
     }
     if(row!=null)while(row.getChildCount()<columns)row.addView(new View(getContext()),d.weight());
@@ -469,11 +922,8 @@ final class Cockpit extends FrameLayout {
     }
   }
   FrameLayout sleeve(String name,int i){
-    FrameLayout wrap=new FrameLayout(getContext());int[] colors={0xffb64d42,0xff546f86,0xff87546d,0xff596e59,0xff957342};
-    GradientDrawable bg=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{colors[i%5],0xff211621});bg.setCornerRadius(u(10));wrap.setBackground(bg);wrap.setClipToOutline(true);
-    View disc=new View(getContext()){
-      protected void onDraw(Canvas c){float w=getWidth(),r=w*.41f;Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);ink.setColor(0xcc18141d);c.drawCircle(w*.62f,w*.55f,r,ink);ink.setStyle(Paint.Style.STROKE);ink.setStrokeWidth(w*.005f);ink.setColor(0x30fff1eb);for(int k=1;k<=5;k++)c.drawCircle(w*.62f,w*.55f,r*(.44f+k*.09f),ink);ink.setStyle(Paint.Style.FILL);ink.setColor(ACCENT);c.drawCircle(w*.62f,w*.55f,r*.28f,ink);ink.setColor(NIGHT);c.drawCircle(w*.62f,w*.55f,r*.05f,ink);}
-    };wrap.addView(disc,d.fill());return wrap;
+    FrameLayout wrap=new FrameLayout(getContext());wrap.setBackground(d.round(PANEL,10));wrap.setClipToOutline(true);
+    wrap.addView(new SleevePrint(getContext(),name),d.fill());return wrap;
   }
   static SurfaceView findSurface(View v){if(v instanceof SurfaceView)return (SurfaceView)v;if(v instanceof ViewGroup){ViewGroup g=(ViewGroup)v;for(int i=0;i<g.getChildCount();i++){SurfaceView s=findSurface(g.getChildAt(i));if(s!=null)return s;}}return null;}
   void playlistCover(Entry e,FrameLayout slot){
@@ -485,6 +935,21 @@ final class Cockpit extends FrameLayout {
     int edge=d.dp(46);
     copyCover(e,slot,e.rect.left+d.dp(17),e.rect.centerY()-edge/2,edge,100);
   }
+  void showArtwork(FrameLayout slot,Bitmap bmp,boolean animate){
+    ImageView art=new ImageView(getContext());art.setImageBitmap(bmp);art.setScaleType(ImageView.ScaleType.CENTER_CROP);
+    slot.addView(art,1,d.fill());if(animate)d.glass.enter(art,0,195);
+  }
+  boolean clearCrop(Page page,Entry entry,Rect area){
+    // Flutter keeps rows under its pinned toolbar in the semantics tree.
+    if(area.top<d.dp(80) || area.bottom>page.height-d.dp(88))return false;
+    Entry back=page.back();
+    if(back!=null && area.top<back.rect.bottom+d.dp(10))return false;
+    for(Entry other:page.items){
+      if(other.id==entry.id || !other.tap() || other.rect.width()>page.width*.4f)continue;
+      if(Rect.intersects(other.rect,area))return false;
+    }
+    return true;
+  }
   void copyCover(Entry e,FrameLayout slot,int x,int y,int edge,int resolution){
     if(Build.VERSION.SDK_INT<26)return;
     String key=fingerprint;
@@ -495,14 +960,16 @@ final class Cockpit extends FrameLayout {
         boolean match=false;for(Entry item:p.items)if(item.id==e.id && item.label.equals(e.label)&&item.rect.equals(e.rect))match=true;
         if(!match)return;
         SurfaceView s=findSurface(d.flutter);if(s==null || !s.getHolder().getSurface().isValid())return;
-        if(x<0 || y<d.dp(80)||x+edge>s.getWidth()||y+edge>s.getHeight()-d.dp(88))return;
+        Rect crop=new Rect(x,y,x+edge,y+edge);
+        if(x<0 || x+edge>s.getWidth() || y+edge>s.getHeight() || !clearCrop(p,e,crop))return;
         Bitmap bmp=Bitmap.createBitmap(resolution,resolution,Bitmap.Config.ARGB_8888);
-        PixelCopy.request(s,new Rect(x,y,x+edge,y+edge),bmp,code->{if(code==PixelCopy.SUCCESS && slot.isShown() && key.equals(fingerprint)){
+        PixelCopy.request(s,crop,bmp,code->{if(code==PixelCopy.SUCCESS && slot.isShown() && key.equals(fingerprint) && active && !manual && goal==0 && leaving==0){
           int rgb=bmp.getPixel(resolution/4,resolution/4);if(Math.abs(Color.red(rgb)-Color.green(rgb))<6 && Math.abs(Color.blue(rgb)-Color.red(rgb))<7 && Color.red(rgb)<75)return;
-          ImageView art=new ImageView(getContext());art.setImageBitmap(bmp);art.setScaleType(ImageView.ScaleType.CENTER_CROP);slot.addView(art,d.fill());
+          if(slot==detailSlot && mode==DETAIL)detailArt=bmp;
+          showArtwork(slot,bmp,true);
         }},d.b.main);
       }catch(ReflectiveOperationException|RuntimeException ignored){}
-    },1050);
+    },420);
   }
   final class Icon extends View {
     final int id;final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);

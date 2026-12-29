@@ -22,10 +22,688 @@ public final class DriveChecks extends Instrumentation {
   private volatile long selected = -1;
   private volatile boolean paused, resumed, next, previous;
   private volatile long seek = -1;
+  private volatile boolean dropPause;
+  private volatile int pauses,selections;
   private final StringBuilder result = new StringBuilder();
   private Bitmap art;
-  boolean fixture;
-  public void onCreate(Bundle args) { super.onCreate(args); fixture=args!=null && "local-library".equals(args.getString("fixture")); start(); }
+  boolean fixture, dockTest, centerTest,protocolTest,modeTest;
+  boolean focusTest,voiceListTest,repeatWidget;
+  void widgetSeries()throws Exception{
+    expect("mock session ready for repeated selection",()->center.registered && center.queueCount==2 && b.activeId()==1 && b.playing() && center.title.equals("暮色公路"));
+    String list=center.text(30);
+    for(int i=0;i<40;i++){
+      int index=(i+1)%2;
+      String target=index==1?"海岸线":"暮色公路";
+      // Keep the 20 V2 selections and add 10 V2 -> legacy round trips on the same queue.
+      boolean legacy=i>=20 && index==0;
+      int expectedCalls=i+1;
+      if(!(legacy?center.legacy(21,6,list+":"+index):center.widget(47,0,6,list+":"+index)))throw new AssertionError("not accepted at "+i);
+      expect((legacy?"legacy":"widget")+" selection "+expectedCalls,()->(legacy || center.widgetCode==200) && selections==expectedCalls && selected==index+1 && b.activeId()==selected && b.playing() && target.equals(b.title) && target.equals(center.title));
+      if(center.number(8)!=index || !center.text(24).equals(list+":"+index))throw new AssertionError("stale metadata at "+i);
+    }
+    List<QueueItem> rows=new ArrayList<>();
+    for(int count:new int[]{1,100,101}){
+      while(rows.size()<count){int n=rows.size()+1;rows.add(new QueueItem(new MediaDescriptionCompat.Builder().setTitle("测试曲目"+n).setMediaId("fixture-"+n).build(),n));}
+      ArrayList<QueueItem> snapshot=new ArrayList<>(rows);
+      runOnMainSync(()->session.setQueue(snapshot));
+      expect("published queue size for "+count,()->b.queue.size()==count && center.queueCount==Math.min(count,100));
+    }
+    center.widget(47,0,6,list+":1");
+    expect("old list rejected after replacement",()->center.widgetCode==400 && selected==1);
+    center.widget(47,0,6,center.text(30)+":100");
+    expect("unpublished item rejected",()->center.widgetCode==400 && selected==1);
+    // Deliberately use distinct art here. The network fixture supplies the same cover for every song.
+    int warm=Color.rgb(233,83,36),cool=Color.rgb(21,96,211);
+    runOnMainSync(()->testCover("warm",warm));
+    expect("first jacket and backdrop match",()->matchesCover("warm",warm));
+    runOnMainSync(()->{testCover("skip",Color.GREEN);testCover("cool",cool);});
+    expect("rapid switch uses latest artwork",()->matchesCover("cool",cool));
+    long changedAt=SystemClock.elapsedRealtime();
+    expect("previous artwork cannot return",()->SystemClock.elapsedRealtime()-changedAt>=1200 && matchesCover("cool",cool));
+    runOnMainSync(()->metadata(true));
+    expect("missing artwork clears old background",()->b.title.equals("海岸线") && d.currentArt==null && d.glass.album==null && !d.cover.spinning);
+    result.append("widget-series passed\n");
+  }
+  void testCover(String name,int color){
+    Bitmap image=Bitmap.createBitmap(128,96,Bitmap.Config.ARGB_8888);
+    image.eraseColor(color);
+    session.setMetadata(new MediaMetadataCompat.Builder().putString(METADATA_KEY_MEDIA_ID,name)
+        .putString(METADATA_KEY_TITLE,name).putBitmap(METADATA_KEY_ALBUM_ART,image).build());
+  }
+  boolean matchesCover(String name,int color){
+    Bitmap haze=d.glass.album;
+    return name.equals(b.title) && d.currentArt!=null && d.currentArt==b.art && d.currentArt.getPixel(0,0)==color
+        && d.cover.jacket.getDrawable() instanceof android.graphics.drawable.BitmapDrawable
+        && ((android.graphics.drawable.BitmapDrawable)d.cover.jacket.getDrawable()).getBitmap()==d.currentArt
+        && haze!=null && haze.getPixel(haze.getWidth()/2,haze.getHeight()/2)==color;
+  }
+  void overlayAccess(boolean allow)throws Exception{
+    if(!Build.HARDWARE.matches("ranchu|goldfish"))throw new AssertionError("emulator only");
+    String command="appops set com.trim.music SYSTEM_ALERT_WINDOW "+(allow?"allow":"ignore");
+    try(java.io.InputStream output=new ParcelFileDescriptor.AutoCloseInputStream(getUiAutomation().executeShellCommand(command))){
+      if(output.read()!=-1)throw new AssertionError("appops failed");
+    }
+  }
+  void overlayLife()throws Exception{
+    LyricWindow w=b.overlay;
+    if(!android.provider.Settings.canDrawOverlays(b.ctx))throw new AssertionError("requires disposable emulator overlay grant");
+    boolean enabled=w.enabled();
+    try{
+      click("海岸线");
+      expect("before overlay test",()->b.playing() && b.liveLine.startsWith("测试字幕 B") && !b.queueBusy());
+      runOnMainSync(()->w.prefs.edit().putBoolean("localOverlay",true).apply());
+      getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME);
+      expect("live lyrics before revoke",()->!w.foreground && w.view!=null && w.view.isShown() && w.current().contentEquals(w.view.getText()));
+      long pos=b.position();
+      overlayAccess(false);
+      expect("revocation hides window and keeps audio",()->w.view==null && w.label().equals("待授权") && b.playing() && b.position()>pos+1000 && center.lyric.contains("测试字幕 B"));
+      overlayAccess(true);
+      expect("regrant restores current line",()->!w.foreground && w.view!=null && w.view.isShown() && b.playing() && b.liveLine.startsWith("测试字幕 B") && w.current().contentEquals(w.view.getText()));
+      runOnMainSync(()->{b.setLyrics("[00:00.00]长句测试用于验证字号自适应与边缘省略避免文字超出浮窗边界遮挡其他应用的内容与操作按钮");w.run();});
+      expect("long line constrained",()->w.view!=null && w.view.getText().toString().startsWith("长句测试") && w.view.getLineCount()>0 && w.view.getLineCount()<=2 && w.params.x>=0 && w.params.x+w.params.width<=w.lastWidth && w.params.y+w.params.height<=w.lastHeight*.9f);
+      shot("overlay-long");
+      runOnMainSync(()->{b.setLyrics("");w.run();});
+      expect("after long line",()->w.view!=null && b.liveLine.contentEquals(w.view.getText()));
+    }finally{
+      runOnMainSync(()->{w.prefs.edit().putBoolean("localOverlay",enabled).apply();w.hide();b.pausePlayback();});
+    }
+  }
+  String extraFixture="";
+  void extendedCheck()throws Exception{
+    expect("extended fixture ready",()->{
+      b=OemBridge.live;
+      return b!=null && (d=b.screen)!=null && b.controls!=null && d.cockpit!=null && d.cockpit.isShown()
+          && d.host.hasWindowFocus() && center.registered && lookup(d.cockpit,"海岸线")!=null;
+    });
+    Cockpit c=d.cockpit;
+    int before=center.requests;
+    if(extraFixture.equals("voice-background") || extraFixture.equals("session-probe")){
+      click("歌单");click("沿海自驾");click("播放全部");
+      expect("background test playlist ready",()->b.playing() && "暮色公路".equals(b.title) && b.position()>500 && center.queueCount==16 && !b.queueBusy());
+      getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME);
+      expect("launcher holds focus",()->!b.overlay.foreground && !d.host.hasWindowFocus() && b.playing());
+      result.append("background actions="+b.state.getActions()+" search="+b.can(ACTION_PLAY_FROM_SEARCH)+" queue="+b.can(ACTION_SKIP_TO_QUEUE_ITEM)+" mediaId="+b.can(ACTION_PLAY_FROM_MEDIA_ID)+"\n");
+      if(extraFixture.equals("session-probe")){
+        if(!android.os.Build.HARDWARE.matches("ranchu|goldfish") || b.queue.size()!=16 || !"灯塔".contentEquals(b.queue.get(9).getDescription().getTitle()) || !"旅人".equals(b.artist))throw new AssertionError("fixture only");
+        result.append("initial queue="+b.sessionQueue.size()+" active="+b.state.getActiveQueueItemId()+"\n");
+        for(int method=0;method<3;method++){
+          final int index=method;
+          String target=new String[]{"灯塔","晚霞","山海之间"}[method];
+          String by=method==1?"旅人":"北岸乐队";
+          runOnMainSync(()->{
+            Bundle args=new Bundle();args.putString("android.intent.extra.title",target);args.putString("android.intent.extra.artist",by);
+            if(index==0)b.controls.skipToQueueItem(9);
+            else if(index==1)b.controls.playFromSearch(target,args);
+            else b.controls.playFromMediaId("00000000-0000-0000-0000-0000000003ed",args);
+          });
+          long until=SystemClock.elapsedRealtime()+16000;
+          expect("observe session method "+index,()->SystemClock.elapsedRealtime()>=until || (b.playing() && b.title.equals(target) && b.position()>600));
+          runOnMainSync(()->result.append("method="+index+" expected="+target+" actual="+b.title+" artist="+b.artist+" current="+b.state.getActiveQueueItemId()+" playing="+b.playing()+" position="+b.position()+" foreground="+b.overlay.foreground+"\n"));
+        }
+        runOnMainSync(b::pausePlayback);return;
+      }
+      center.speak(0x2000002,new org.json.JSONObject());
+      expect("background voice pause",()->center.answer.equals("已暂停") && b.state.getState()==STATE_PAUSED && !b.overlay.foreground);
+      center.speak(0x2000001,new org.json.JSONObject());
+      expect("background voice resume",()->center.answer.equals("正在播放") && b.playing() && !b.overlay.foreground);
+      center.speak(0x2000004,new org.json.JSONObject());
+      expect("background next from playlist",()->center.answer.equals("已切歌") && "海岸线".equals(b.title) && b.playing() && !b.overlay.foreground && center.title.equals(b.title));
+      center.speak(0x10000002,new org.json.JSONObject());
+      expect("background artist reply",()->center.answer.equals("歌手是北岸乐队") && !b.overlay.foreground);
+      center.speak(0x2000008,new org.json.JSONObject());
+      expect("background previous from playlist",()->center.answer.equals("已切歌") && "暮色公路".equals(b.title) && b.playing() && !b.overlay.foreground && center.title.equals(b.title));
+      int claimed=center.requests;
+      center.speak(0x4000008,new org.json.JSONObject().put("titleName","灯塔").put("artistName","北岸乐队"));
+      expect("background specific track reply",()->!center.answer.isEmpty());
+      result.append("background song reply="+center.answer+" actual="+b.title+" requests="+(center.requests-claimed)+"\n");
+      if(!center.answer.equals("正在播放灯塔"))throw new AssertionError("target not confirmed: "+center.answer);
+      expect("background target confirmed",()->b.playing() && b.title.equals("灯塔") && b.artist.equals("北岸乐队") && center.title.equals(b.title) && b.position()>500 && b.overlay.foreground && b.screen!=null && b.screen.host.hasWindowFocus());
+      long at=b.position();
+      expect("target advances without second claim",()->b.playing() && b.title.equals("灯塔") && b.position()>at+1500 && center.requests==claimed+1);
+      runOnMainSync(b::pausePlayback);
+    }else if(extraFixture.equals("overlay-life")){
+      overlayLife();
+    }else if(extraFixture.equals("voice-guards")){
+      center.speak(0x4000020,new org.json.JSONObject().put("albumName","天际线").put("artistName","旅人").put("listFeedBack",false));
+      expect("wrong album artist refused",()->center.answer.contains("不匹配") && center.requests==before && !b.playing());
+      // This is a track title in the fixture, not a verified album. Never auto-play the single hit.
+      center.speak(0x4000010,new org.json.JSONObject().put("albumName","灯塔").put("listFeedBack",false));
+      expect("single uncertain hit requires choice",()->center.answer.equals("-10000") && center.requests==before && !b.playing());
+      org.json.JSONObject data=new org.json.JSONObject(center.response.getString("searchResult")).getJSONObject("data");
+      org.json.JSONArray rows=data.getJSONArray("mediaItems");
+      if(rows.length()!=1 || !rows.getJSONObject(0).getString("songName").equals("灯塔") || !rows.getJSONObject(0).getString("albumName").isEmpty())throw new AssertionError("unverified album");
+      runOnMainSync(()->c.query.setText("新搜索"));
+      center.speak(0x4400000,new org.json.JSONObject().put("searchId",data.getString("searchId")).put("chosenContentId",rows.getJSONObject(0).getString("id")));
+      expect("edited query invalidates result",()->center.answer.contains("失效") && center.requests==before && !b.playing());
+    }else if(extraFixture.equals("voice-expiry")){
+      center.speak(0x4000010,new org.json.JSONObject().put("albumName","天际线").put("listFeedBack",true));
+      expect("candidate before expiry",()->center.answer.equals("-10000") && b.voiceBusy() && !b.playing());
+      checkAlbum("天际线","北岸乐队",before);
+      org.json.JSONObject data=new org.json.JSONObject(center.response.getString("searchResult")).getJSONObject("data");
+      String id=data.getJSONArray("mediaItems").getJSONObject(0).getString("id");
+      long began=SystemClock.elapsedRealtime();
+      // Use the real expiry clock. Check that the same result page stays active on both sides of the deadline.
+      expect("candidate still valid at 35 seconds",()->SystemClock.elapsedRealtime()-began>=35000 && b.voiceBusy() && c.query.getText().toString().equals("天际线"));
+      expect("candidate expired after 60 seconds",()->SystemClock.elapsedRealtime()-began>=60500 && !b.voiceBusy() && c.mode==Cockpit.SEARCH && d.host.hasWindowFocus() && lookup(c,"海岸线")!=null);
+      center.speak(0x4400000,new org.json.JSONObject().put("searchId",data.getString("searchId")).put("chosenContentId",id).put("userSelect",1));
+      expect("expired choice cannot take source",()->center.answer.contains("失效") && !b.playing() && center.requests==before);
+    }else if(extraFixture.equals("voice-chart")){
+      center.speak(0x4000040,new org.json.JSONObject().put("searchQuery","沿海自驾").put("typeName","错误歌单").put("listFeedBack",true));
+      expect("collection uses search query first",()->center.answer.equals("已打开歌单沿海自驾") && c.mode==Cockpit.DETAIL && center.requests==before && !b.playing());
+      center.speak(0x4000080,new org.json.JSONObject().put("subTypeName","落日时分").put("typeName","不存在").put("listFeedBack",false));
+      expect("local chart plays first track",()->center.answer.equals("正在播放暮色公路") && b.playing() && b.title.equals("暮色公路") && b.position()>500 && c.detail.equals("落日时分榜") && center.requests>before);
+      expect("local chart queue published",()->!b.queueBusy() && center.queueCount==16 && b.queue.size()==16 && b.activeId()==b.queue.get(0).getQueueId());
+      runOnMainSync(b::pausePlayback);
+    }else if(extraFixture.equals("intent-controls")){
+      // Start the same wait as the system entry while a tab transition is in progress.
+      int[] xy=new int[2];int[] serial=new int[1];
+      runOnMainSync(()->{
+        c.go(Cockpit.SETS);
+        c.nav[1].getLocationOnScreen(xy);
+        xy[0]+=c.nav[1].getWidth()/2;xy[1]+=c.nav[1].getHeight()/2;
+        serial[0]=++b.searchSerial;
+        b.waitSearch("海岸线",new Bundle(),SystemClock.uptimeMillis()+4000,serial[0]);
+      });
+      long down=SystemClock.uptimeMillis();
+      for(int action:new int[]{MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP}){
+        MotionEvent event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,xy[0],xy[1],0);
+        event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        try{sendPointerSync(event);}finally{event.recycle();}
+      }
+      expect("touch cancels delayed system play",()->SystemClock.uptimeMillis()>down+4200 && c.mode==Cockpit.LIB
+          && c.goal==0 && b.searchSerial>serial[0] && !b.searching() && !b.playing() && center.requests==before);
+      runOnMainSync(()->{
+        c.go(Cockpit.HOME);
+        b.waitSearch("海岸线",new Bundle(),SystemClock.uptimeMillis()+4000,++b.searchSerial);
+        b.pausePlayback();
+      });
+      long pausedAt=SystemClock.uptimeMillis();
+      expect("pause cancels delayed system play",()->SystemClock.uptimeMillis()>pausedAt+4200 && c.mode==Cockpit.HOME
+          && c.goal==0 && !b.searching() && !b.playing() && center.requests==before);
+      runOnMainSync(()->{
+        c.go(Cockpit.LIB);
+        long until=SystemClock.uptimeMillis()+12000;
+        b.waitSearch("海岸线",new Bundle(),until,++b.searchSerial);
+        b.waitSearch("暮色公路",new Bundle(),until,++b.searchSerial);
+      });
+      expect("latest system request wins",()->b.playing() && b.title.equals("暮色公路") && b.position()>1000 && center.requests==before+1);
+      runOnMainSync(b::pausePlayback);
+    }else if(extraFixture.equals("voice-album")){
+      center.speak(0x4000010,new org.json.JSONObject().put("albumName","天际线").put("listFeedBack",true));
+      expect("album response",()->!center.answer.isEmpty());
+      checkAlbum("天际线","北岸乐队",before);
+      center.speak(0x4000020,new org.json.JSONObject().put("artistName","旅人").put("albumName","沿海日记").put("listFeedBack",true));
+      expect("artist album response",()->!center.answer.isEmpty());
+      checkAlbum("沿海日记","旅人",before);
+      org.json.JSONObject data=new org.json.JSONObject(center.response.getString("searchResult")).getJSONObject("data");
+      org.json.JSONObject picked=data.getJSONArray("mediaItems").getJSONObject(0);
+      center.speak(0x4400000,new org.json.JSONObject().put("searchId",data.getString("searchId")).put("contentId",picked.getString("id")).put("userSelect",1));
+      expect("explicit album result plays",()->b.playing() && b.title.equals("暮色公路") && b.artist.equals("旅人") && center.answer.equals("正在播放暮色公路"));
+      runOnMainSync(b::pausePlayback);
+    }else{
+      int op=extraFixture.equals("voice-history")?0x4100000:extraFixture.equals("voice-favorites")?0x4000100:0x4000200;
+      center.speak(op,new org.json.JSONObject());
+      expect("collection response",()->!center.answer.isEmpty());
+      result.append(extraFixture+" reply="+center.answer+" mode="+c.mode+" track="+b.title+"\n");
+      if(op==0x4000200){
+        if(b.playing() || center.requests!=before || !center.answer.contains("已下载"))throw new AssertionError("empty downloads not handled");
+      }else{
+        expect("collection first track confirmed",()->b.playing() && b.position()>500 && b.title.equals("暮色公路") && center.answer.equals("正在播放暮色公路"));
+        runOnMainSync(b::pausePlayback);
+      }
+    }
+    result.append(extraFixture+" passed\n");
+  }
+  void checkAlbum(String album,String artist,int before)throws Exception{
+    if(!center.answer.equals("-10000") || center.requests!=before || b.playing()){
+      runOnMainSync(()->{for(MusicSurface.Entry e:d.cockpit.tracks(d.cockpit.current))result.append(e.label.replace('\n','|')+"\n");});
+      throw new AssertionError("album candidates: "+center.answer);
+    }
+    org.json.JSONArray songs=new org.json.JSONObject(center.response.getString("searchResult")).getJSONObject("data").getJSONArray("mediaItems");
+    if(!album.equals(d.cockpit.submitted))throw new AssertionError("wrong album keyword");
+    List<String> expected=album.equals("天际线")?Arrays.asList("海岸线","山海之间","灯塔","雾中的桥"):Arrays.asList("暮色公路","北岸来信","晚霞","启程");
+    if(songs.length()!=expected.size())throw new AssertionError("album size "+songs.length());
+    for(int i=0;i<songs.length();i++){
+      org.json.JSONObject row=songs.getJSONObject(i);
+      if(!expected.get(i).equals(row.getString("songName")) || !artist.equals(row.getString("singerName")) || !row.getString("albumName").isEmpty())throw new AssertionError("wrong album candidate or invented album");
+    }
+    result.append("album verified "+album+" "+songs.length()+"\n");
+  }
+  void namedListCheck()throws Exception{
+    expect("voice lists ready",()->{b=OemBridge.live;return b!=null && (d=b.screen)!=null && d.cockpit!=null && d.cockpit.isShown() && center.registered && lookup(d.cockpit,"海岸线")!=null;});
+    click("海岸线");
+    expect("initial voice track",()->b.playing() && b.title.equals("海岸线") && b.position()>800 && !b.queueBusy());
+    center.other();expect("voice lists paused",()->b.state!=null && b.state.getState()==STATE_PAUSED);
+    int before=center.requests;
+    center.speak(0x4000080,new org.json.JSONObject().put("subTypeName","暮色公路").put("listFeedBack",false));
+    expect("missing chart cannot play same named track",()->center.answer.contains("未找到指定歌单") && !b.playing() && center.requests==before);
+    center.speak(0x4000001,new org.json.JSONObject().put("playlistName","暮色公路").put("listFeedBack",false));
+    expect("song with requested playlist name cannot play",()->center.answer.contains("未找到指定歌单") && !b.playing() && center.requests==before);
+    center.speak(0x4200000,new org.json.JSONObject().put("subFeature","playlist").put("searchQuery","沿海自驾").put("listFeedBack",true));
+    expect("named playlist browse stays paused",()->center.answer.equals("已打开歌单沿海自驾") && d.cockpit.mode==Cockpit.DETAIL && !b.playing() && center.requests==before);
+    center.deny=true;
+    center.speak(0x4000001,new org.json.JSONObject().put("playlistName","沿海自驾").put("listFeedBack",false));
+    expect("named playlist refused",()->center.answer.contains("未确认切换") && center.requests>before && !b.playing() && b.title.equals("海岸线"));
+    center.deny=false;
+    center.speak(0x4000001,new org.json.JSONObject().put("playlistName","沿海自驾").put("searchQuery","海岸线").put("listFeedBack",false));
+    expect("named playlist track and reply",()->center.answer.equals("正在播放暮色公路") && b.playing() && b.title.equals("暮色公路") && b.position()>500);
+    expect("named playlist playback confirmed",()->!b.queueBusy() && b.playing() && b.title.equals("暮色公路") && center.queueCount==16 && b.queue.size()==16 && b.activeId()==b.queue.get(0).getQueueId());
+  }
+  void focusCheck()throws Exception{
+    expect("navigation fixture ready",()->{b=OemBridge.live;return b!=null && (d=b.screen)!=null && d.cockpit!=null && d.cockpit.isShown() && lookup(d.cockpit,"暮色公路")!=null;});
+    click("暮色公路");
+    expect("playing before navigation",()->b.playing() && b.title.equals("暮色公路") && b.position()>800 && !b.queueBusy());
+    android.media.AudioManager manager=(android.media.AudioManager)b.ctx.getSystemService(Context.AUDIO_SERVICE);
+    for(boolean manual:new boolean[]{false,true}){
+      android.media.AudioFocusRequest prompt=new android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+        .setAudioAttributes(new android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE).setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build())
+        .setOnAudioFocusChangeListener(change->result.append("prompt focus="+change+"\n"),b.main).build();
+      if(manager.requestAudioFocus(prompt)!=android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED)throw new AssertionError("prompt focus refused");
+      try{
+        long start=SystemClock.elapsedRealtime();
+        expect("navigation window",()->SystemClock.elapsedRealtime()-start>1300);
+        result.append("playing during prompt="+b.playing()+"\n");
+        if(manual){runOnMainSync(()->b.controls.pause());expect("manual pause during guidance",()->!b.playing());}
+      }finally{manager.abandonAudioFocusRequest(prompt);}
+      long end=SystemClock.elapsedRealtime();
+      expect("after guidance manual="+manual,()->SystemClock.elapsedRealtime()-end>2000 && b.playing()!=manual && b.title.equals("暮色公路"));
+    }
+  }
+  void modeCheck()throws Exception{
+    expect("ready for playlist mode",()->{b=OemBridge.live;return b!=null && (d=b.screen)!=null && d.cockpit!=null && d.cockpit.isShown() && lookup(d.cockpit,"暮色公路")!=null;});
+    click("歌单");click("沿海自驾");click("播放全部");
+    expect("playlist active",()->b.playing() && b.position()>500);
+    expect("host queue published",()->!b.queueBusy() && b.queue.size()==16 && center.queueCount==16 && b.modeIndex()>=0);
+    result.append("session="+b.sessionQueue.size()+" native="+b.queue.size()+" initial="+b.modeIndex()+"\n");
+    if(b.modeIndex()!=0){center.widget(46,0,0,"");expect("initial list loop",()->center.widgetCode==200 && b.modeIndex()==0 && !b.queueBusy() && b.queue.size()==16);}
+    String list=center.text(30);
+    String[] names={"暮色公路","海岸线","沿海日记","潮汐","北岸来信","山海之间","余晖","风的去向","晚霞","灯塔","渡口","夜行列车","启程","雾中的桥","清晨","海风"};
+    for(int i=0;i<names.length;i++)if(!names[i].contentEquals(b.queue.get(i).getDescription().getTitle()))throw new AssertionError("queue order "+i);
+    runOnMainSync(()->d.cockpit.open(2));
+    expect("car queue visible",()->d.full && d.list.getCount()==16 && !d.cockpit.manual);
+    String initialTrack=b.id;
+    runOnMainSync(()->{
+      b.select(b.queue.get(15));
+      b.search("暂停播放",null);
+    });
+    expect("pause cancels pending native selection",()->!b.queueBusy() && !b.playing() && initialTrack.equals(b.id));
+    center.widget(47,0,6,list+":15");
+    expect("widget plays last native track",()->center.widgetCode==200 && b.title.equals("海风") && b.playing() && !b.queueBusy());
+    if(center.number(8)!=15 || !center.text(24).equals(list+":15"))throw new AssertionError("queue identity changed");
+    runOnMainSync(()->d.list.performItemClick(null,1,1));
+    expect("car returns to second track",()->!b.queueBusy() && b.title.equals("海岸线") && b.playing() && center.title.equals(b.title));
+    center.widget(46,0,1,"");expect("native widget repeat one",()->center.widgetCode==200 && b.modeIndex()==1 && "单曲".contentEquals(d.mode.getText()));
+    if(center.number(18)!=1)throw new AssertionError("widget mode reporting");
+    center.speak(0x2000400,new org.json.JSONObject().put("modeType",2));
+    expect("native EVA shuffle",()->center.answer.equals("已随机播放") && b.modeIndex()==2 && b.queue.size()==16 && !b.queueBusy());
+    center.widget(47,0,6,list+":15");expect("old queue rejected after shuffle",()->center.widgetCode==400 && b.title.equals("海岸线"));
+    runOnMainSync(()->d.mode.performClick());
+    expect("mode menu shows shuffle",()->d.menu!=null && d.menu.isShowing() && lookup(d.menu.panel,"随机播放")!=null && ((View)lookup(d.menu.panel,"随机播放").getParent()).isSelected());
+    shot("mode-options");
+    runOnMainSync(()->((View)lookup(d.menu.panel,"顺序播放").getParent()).performClick());
+    expect("native sequential",()->!b.queueBusy() && b.modeIndex()==3 && "顺序".contentEquals(d.mode.getText()) && b.queue.size()==16);
+    center.widget(46,0,0,"");expect("native list loop restored",()->center.widgetCode==200 && b.modeIndex()==0 && !b.queueBusy());
+    runOnMainSync(()->d.toggle());
+    expect("playlist still active after controls",()->d.cockpit.isShown() && d.cockpit.mode==Cockpit.DETAIL && !d.cockpit.manual && lookup(d.cockpit,"播放全部")!=null);
+    click("曲库");expect("navigation still works",()->d.cockpit.mode==Cockpit.LIB && d.cockpit.goal==0);
+    runOnMainSync(()->b.controls.pause());
+  }
+  void protocolCheck()throws Exception{
+    expect("protocol session and queue",()->center.registered && center.queueCount==2 && center.title.equals("暮色公路") && b.playing());
+    if(!android.provider.Settings.canDrawOverlays(b.ctx)){
+      runOnMainSync(()->{
+        boolean fg=b.overlay.foreground,enabled=b.overlay.enabled();
+        try{
+          b.overlay.foreground=false;b.overlay.prefs.edit().putBoolean("localOverlay",true).apply();b.overlay.run();
+          if(b.overlay.view!=null || !b.overlay.label().equals("待授权") || !b.playing() || !center.lyric.contains("第一段"))throw new AssertionError("no overlay fallback");
+        }finally{b.overlay.foreground=fg;b.overlay.prefs.edit().putBoolean("localOverlay",enabled).apply();b.overlay.run();}
+      });
+      result.append("no overlay permission keeps OEM lyrics and audio OK\n");
+    }
+    String list=center.text(30);
+    if(center.number(8)!=0 || !center.text(24).equals(list+":0") || center.number(47)!=7 || center.number(48)!=1)throw new AssertionError("session mapping");
+    center.widget(47,0,6,"stale");expect("unknown queue item rejected",()->center.widgetCode==400 && selected==-1);
+    center.widget(47,0,5,list+":1");expect("wrong source rejected",()->center.widgetCode==400 && selected==-1);
+    center.widget(47,0,6,list+":1");expect("widget selects queue item",()->center.widgetCode==200 && selected==2 && center.title.equals("海岸线"));
+    if(center.number(8)!=1 || !center.text(24).equals(list+":1") || !center.lyric.isEmpty())throw new AssertionError("queue change");
+    center.widget(46,0,1,"");expect("widget repeat one",()->center.widgetCode==200 && b.repeat==1);
+    if(center.number(18)!=1)throw new AssertionError("mode field");
+    center.speak(0x2000010,new org.json.JSONObject());expect("heart added",()->center.answer.equals("已收藏") && b.liked);
+    if(center.number(21)!=1)throw new AssertionError("heart field");
+    center.speak(0x2000020,new org.json.JSONObject());expect("heart removed",()->center.answer.equals("已取消收藏") && !b.liked);
+    if(!center.legacy(17,6,"") || center.legacy(17,5,"") || !center.legacy(21,6,list+":0"))throw new AssertionError("legacy callbacks");
+    expect("legacy queue selection",()->selected==1 && center.title.equals("暮色公路"));
+    center.legacy(15,6,"yes");expect("legacy favorite",()->b.liked);
+    center.legacy(32,6,"no");expect("legacy unfavorite",()->!b.liked);
+    center.speak(0x2000004,new org.json.JSONObject());expect("next reaches player",()->next);
+    center.speak(0x2000008,new org.json.JSONObject());expect("previous reaches player",()->previous);
+    runOnMainSync(()->{b.network.online=true;b.network.changed(false);session.setPlaybackState(new PlaybackStateCompat.Builder().setActions(ACTION_PLAY).setState(STATE_ERROR,42000,0).build());});
+    expect("network interruption armed",()->b.network.interrupted);
+    runOnMainSync(()->b.network.changed(true));expect("owned track resumes",()->resumed && b.playing());
+    runOnMainSync(()->{b.network.changed(false);state(false);});
+    expect("manual pause cancels resume",()->!b.playing() && b.network.track.isEmpty());
+    center.other();expect("session still paused",()->!b.playing());
+    int count=center.requests;runOnMainSync(()->state(true));
+    expect("late playback does not steal source",()->paused && !b.playing() && center.requests==count);
+    center.deny=true;
+    runOnMainSync(()->{resumed=false;next=false;previous=false;selected=-1;seek=-1;});
+    center.widget(43,0,0,"");
+    expect("refused widget next",()->center.widgetCode==400 && !next && !b.playing());
+    int denied=center.requests;
+    if(!center.legacy(4,6,""))throw new AssertionError("legacy previous not received");
+    expect("legacy previous requests source",()->center.requests>denied && b.status.contains("未授予"));
+    int afterLegacy=center.requests;
+    runOnMainSync(()->b.select(b.queue.get(1)));
+    expect("queue tap requests source",()->center.requests>afterLegacy && b.status.contains("未授予"));
+    int afterQueue=center.requests;
+    runOnMainSync(()->b.search("继续播放",null));
+    expect("local voice requests source",()->center.requests>afterQueue && b.status.contains("未授予"));
+    center.speak(0x4001000,new org.json.JSONObject());
+    expect("denied controls never reach session",()->center.answer.contains("未确认切换") && !resumed && !next && !previous && selected==-1 && seek==-1 && !b.playing());
+    center.deny=false;
+    if(!center.legacy(1,6,""))throw new AssertionError("legacy play not received");
+    expect("legacy play after source grant",()->resumed && b.playing() && center.owner.equals("com.trim.music"));
+    runOnMainSync(()->session.setPlaybackState(new PlaybackStateCompat.Builder().setActions(ACTION_PAUSE|ACTION_PLAY).setState(STATE_BUFFERING,42000,0).build()));
+    expect("buffering offers pause",()->b.state.getState()==STATE_BUFFERING && b.pauseAvailable());
+    int firstPause=pauses;
+    runOnMainSync(()->{dropPause=true;d.play.performClick();});
+    expect("unacknowledged pause retried",()->pauses==firstPause+2 && b.state.getState()==STATE_PAUSED);
+    runOnMainSync(()->state(true));expect("resume after pause acknowledgement",b::playing);
+    int priorPauses=pauses;
+    runOnMainSync(()->{dropPause=true;b.pausePlayback();b.search("继续播放",null);});
+    long resumedAt=SystemClock.elapsedRealtime();
+    expect("new play cancels pause retry",()->SystemClock.elapsedRealtime()-resumedAt>1500 && b.playing() && pauses==priorPauses+1);
+    center.legacy(2,6,"");expect("legacy pause after grant",()->!b.playing());
+    registrationCheck();
+  }
+  void registrationCheck()throws Exception{
+    for(String scenario:new String[]{"granted","denied","pause","timeout"}){
+      com.cvencent.fnmusic.zeekr.car.media.MockCenter delayed=new com.cvencent.fnmusic.zeekr.car.media.MockCenter();
+      delayed.holdRegistration=true;delayed.deny=scenario.equals("denied");
+      List<String> outcomes=new CopyOnWriteArrayList<>();
+      runOnMainSync(()->{delayed.install();resumed=false;b.bind(this,session);});
+      expect("registration held "+scenario,()->delayed.waitingGrant!=null && !b.playing());
+      runOnMainSync(()->{
+        b.beforePlay(()->{outcomes.add("play");b.controls.play();},outcomes::add);
+        if(scenario.equals("pause"))b.search("暂停播放",null);
+      });
+      if(outcomes.contains("play"))throw new AssertionError("playback bypassed pending registration");
+      if(scenario.equals("timeout"))expect("registration times out safely",()->outcomes.size()==1 && !resumed);
+      delayed.releaseRegistration();
+      expect("registration completed "+scenario,()->delayed.registered && outcomes.size()==1);
+      if(scenario.equals("granted")){
+        expect("deferred playback after grant",()->resumed && b.playing() && delayed.requests==1 && outcomes.get(0).equals("play"));
+        runOnMainSync(()->b.controls.pause());expect("stop deferred playback",()->!b.playing());
+      }else if(resumed || b.playing() || outcomes.contains("play") || delayed.requests!=(delayed.deny?1:0)){
+        throw new AssertionError("late source claim or playback "+scenario+" "+outcomes+" requests="+delayed.requests);
+      }
+    }
+    com.cvencent.fnmusic.zeekr.car.media.MockCenter retry=new com.cvencent.fnmusic.zeekr.car.media.MockCenter();
+    retry.missedCallbacks=2;
+    runOnMainSync(()->{retry.install();resumed=false;b.bind(this,session);});
+    expect("waiting for first registration",()->retry.registrations==1);
+    List<Boolean> attempts=new CopyOnWriteArrayList<>();
+    runOnMainSync(()->b.beforePlay(()->{attempts.add(true);b.controls.play();},e->attempts.add(false)));
+    expect("initial playback expires",()->attempts.equals(Collections.singletonList(false)));
+    expect("third registration succeeds without taking source",()->retry.registered && retry.registrations==3 && retry.requests==0 && !b.playing());
+    if(!retry.staleGrantIgnored() || resumed)throw new AssertionError("expired registration reused");
+    retry.refuseType=true;
+    runOnMainSync(()->b.beforePlay(()->{attempts.add(true);b.controls.play();},e->attempts.add(false)));
+    expect("source type refusal prevents playback",()->attempts.equals(Arrays.asList(false,false)) && !b.playing() && retry.published==0);
+    retry.refuseType=false;
+    runOnMainSync(()->b.search("继续播放",null));
+    expect("fresh play after registration retry",()->retry.requests==2 && retry.published>0 && b.playing());
+    runOnMainSync(b::pausePlayback);expect("pause after registration retry",()->!b.playing());
+    result.append("delayed registration scenarios OK\n");
+  }
+  final com.cvencent.fnmusic.zeekr.car.media.MockCenter center=new com.cvencent.fnmusic.zeekr.car.media.MockCenter();
+  void centerCheck() throws Exception {
+    expect("mock center, recovery, voice and real library",()->{b=OemBridge.live;return b!=null && (d=b.screen)!=null && d.cockpit!=null && d.cockpit.isShown() && center.registered && center.recovered && lookup(d.cockpit,"暮色公路")!=null;});
+    if(center.requests!=0)throw new AssertionError("cold idle registration stole focus");
+    center.deny=true;click("暮色公路");
+    expect("local tap waits for source grant",()->center.requests==1 && b.status.contains("未授予") && !b.playing() && !center.owner.equals("com.trim.music"));
+    center.deny=false;click("暮色公路");
+    expect("local tap claims source, real HLS, vehicle LRC",()->b.playing() && center.title.equals("暮色公路") && center.lyric.contains("测试字幕 A") && center.lyric.startsWith("["));
+    if(!center.operations.toString().contains("6, 9, 7"))throw new AssertionError(center.operations.toString());
+    result.append("vehicle transaction count="+center.operations.size()+"\n");
+    int count=center.published;
+    if(center.select(5) || !center.select(6))throw new AssertionError("source selection response");
+    expect("reselection publishes even when playing",()->center.published>count && b.playing());
+    if(center.number(11)!=1 || center.number(47)!=7 || center.number(48)!=1 || center.number(44)==0 || center.text(30).isEmpty())throw new AssertionError("playback info");
+    byte[] png=android.util.Base64.decode(center.text(26),android.util.Base64.DEFAULT);
+    Bitmap icon=BitmapFactory.decodeByteArray(png,0,png.length);
+    if(icon==null || icon.getWidth()!=96 || icon.getHeight()!=96)throw new AssertionError("source icon");icon.recycle();
+    result.append("queue index="+center.number(8)+" active="+b.state.getActiveQueueItemId()+" count="+center.queueCount+"\n");
+    if(center.number(8)>=0 && !center.text(24).equals(center.text(30)+":"+center.number(8)))throw new AssertionError("queue ID mismatch");
+    center.widget(42,1,0,"");expect("secondary screen rejected",()->center.widgetCode==400 && b.playing());
+    center.widget(42,0,0,"");expect("main widget pause",()->center.widgetCode==200 && center.widgetMethod.equals("playCtrlPauseV2") && !b.playing());
+    center.widget(41,0,0,"");expect("main widget play",()->center.widgetCode==200 && center.widgetMethod.equals("playCtrlPlayV2") && b.playing());
+    NotificationManager notifications=(NotificationManager)b.ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+    expect("playback notification present",()->{
+      for(android.service.notification.StatusBarNotification n:notifications.getActiveNotifications())
+        if("com.trim.fn_music.playback".equals(n.getNotification().getChannelId()))return true;
+      return false;
+    });
+    boolean inspected=false;
+    for(android.service.notification.StatusBarNotification notification:notifications.getActiveNotifications()){
+      Notification n=notification.getNotification();if(!"com.trim.fn_music.playback".equals(n.getChannelId()))continue;
+      if(n.fullScreenIntent!=null || n.sound!=null || n.vibrate!=null || n.priority>Notification.PRIORITY_LOW)throw new AssertionError("intrusive playback notification");
+      if(n.actions!=null)for(Notification.Action a:n.actions)if(a.title.toString().matches("(?i)previous|next|pause|play|pass|stop"))throw new AssertionError("English playback notification");
+      inspected=true;result.append("quiet playback notification OK\n");
+    }
+    if(!inspected)throw new AssertionError("playback notification missing during inspection");
+    center.speak(0x4020000,new org.json.JSONObject().put("mediaCtrl","45"));
+    expect("seek to second 45",()->center.answer.contains("已调整") && b.position()>=43500 && b.position()<53000);
+    center.speak(0x4002000,new org.json.JSONObject().put("mediaCtrl","20"));
+    expect("fast forward twenty seconds",()->center.answer.contains("已调整") && b.position()>=63500 && b.position()<77000);
+    center.speak(0x4004000,new org.json.JSONObject().put("mediaCtrl","30"));
+    expect("rewind thirty seconds",()->center.answer.contains("已调整") && b.position()>=33000 && b.position()<50000);
+    // The HLS fixture has 10 s segments. A provisional seek position can snap back
+    // to the start of a segment. Require playback to advance past the target first.
+    long rewindReported=SystemClock.elapsedRealtime();
+    expect("playback advances after rewind",()->b.playing() && SystemClock.elapsedRealtime()-rewindReported>2000 && b.position()>=36500 && b.position()<49000);
+    result.append("before source loss ms="+b.position()+"\n");
+    center.other();
+    // A seek may still emit BUFFERING and a final position update. Sample only a settled pause.
+    long[] pause={-1,0};
+    expect("pause before refused replay",()->{
+      if(b.state==null || b.state.getState()!=STATE_PAUSED){pause[0]=-1;return false;}
+      long now=SystemClock.elapsedRealtime(),position=b.position();
+      if(position!=pause[0]){pause[0]=position;pause[1]=now;return false;}
+      // The official player reports its actual HLS segment offset on pause, while
+      // the earlier playing position was extrapolated. Test refusal against the
+      // measured pause, independently of the seek target checked above.
+      return now-pause[1]>=1000 && position>=30000 && position<50000;
+    });
+    center.deny=true;long stoppedAt=pause[0];int deniedBefore=center.requests;
+    result.append("refused replay baseline ms="+stoppedAt+" requests="+deniedBefore+"\n");
+    center.speak(0x4001000,new org.json.JSONObject());
+    expect("denied replay leaves song paused at same position",()->center.requests>deniedBefore && center.answer.contains("未确认切换") && b.state!=null && b.state.getState()==STATE_PAUSED && Math.abs(b.position()-stoppedAt)<1000 && center.owner.equals("another.app"));
+    long refusedAt=SystemClock.elapsedRealtime();
+    expect("refused replay remains paused",()->SystemClock.elapsedRealtime()-refusedAt>=1200 && b.state!=null && b.state.getState()==STATE_PAUSED && Math.abs(b.position()-stoppedAt)<1000 && center.owner.equals("another.app"));
+    result.append("after refusal ms="+b.position()+"\n");
+    center.deny=false;
+    center.speak(0x4001000,new org.json.JSONObject());expect("replay from start",()->center.answer.contains("已调整") && b.position()<8500 && b.playing() && center.owner.equals("com.trim.music"));
+    center.speak(0x10000001,new org.json.JSONObject());expect("ask song",()->center.answer.contains("暮色公路"));
+    center.speak(0x10000002,new org.json.JSONObject());expect("ask singer",()->center.answer.contains("旅人"));
+    center.speak(0x2000002,new org.json.JSONObject());expect("pause acknowledged",()->!b.playing() && center.answer.contains("暂停"));
+    center.speak(0x4000001,new org.json.JSONObject());expect("plain play acknowledged",()->b.playing() && center.answer.contains("正在播放"));
+    center.other();expect("other source pauses FN",()->!b.playing());
+    center.deny=true;int before=center.requests;
+    center.select(6);expect("source refusal handled",()->center.requests>before && !b.playing() && b.status.contains("未授予"));
+    center.deny=false;center.select(6);expect("source retry resumes",()->b.playing() && center.owner.equals("com.trim.music"));
+    result.append("session actions="+b.state.getActions()+" queue="+b.queue.size()+" mode="+b.repeat+" shuffle="+b.shuffle+" rating="+b.ratingStyle()+"\n");
+    center.speak(0x4000004,new org.json.JSONObject().put("artistName","旅人").put("listFeedBack",true));
+    expect("EVA candidate list without autoplay",()->center.answer.equals("-10000") && b.title.equals("暮色公路"));
+    org.json.JSONObject data=new org.json.JSONObject(center.response.getString("searchResult")).getJSONObject("data");
+    org.json.JSONArray songs=data.getJSONArray("mediaItems");
+    if(songs.length()<2 || songs.length()!=center.response.getJSONArray("contentIdList").length())throw new AssertionError(data.toString());
+    String chosen=songs.getJSONObject(1).getString("id"),expected=songs.getJSONObject(1).getString("songName");
+    if(!chosen.equals(center.response.getJSONArray("contentIdList").getString(1)) || !songs.getJSONObject(1).getString("singerName").equals("旅人"))throw new AssertionError(data.toString());
+    center.speak(0x4400000,new org.json.JSONObject().put("chosenContentId",chosen).put("searchId","expired").put("userSelect",1));
+    expect("mismatched search rejected",()->center.answer.contains("失效") && b.title.equals("暮色公路"));
+    center.speak(0x4400000,new org.json.JSONObject().put("contentIdList",new org.json.JSONArray().put(chosen)).put("searchId",data.getString("searchId")).put("userSelect",1));
+    expect("EVA second result verified",()->b.playing() && expected.equals(b.title) && center.answer.equals("正在播放"+expected) && chosen.equals(center.response.optString("chosenContentId")));
+    center.speak(0x4400000,new org.json.JSONObject().put("chosenContentId",chosen).put("userSelect",1));
+    expect("replayed result rejected",()->center.answer.contains("失效") && expected.equals(b.title));
+    center.speak(0x4000008,new org.json.JSONObject().put("titleName","海岸线").put("artistName","北岸乐队"));
+    expect("EVA artist and title through host",()->b.playing() && b.title.equals("海岸线") && center.answer.contains("海岸线") && center.lyric.contains("测试字幕 B") && !center.lyric.contains("测试字幕 A"));
+    if(!android.provider.Settings.canDrawOverlays(b.ctx))throw new AssertionError("overlay permission not set in emulator");
+    runOnMainSync(()->b.overlay.prefs.edit().putBoolean("localOverlay",true).apply());
+    getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME);
+    expect("overlay above launcher",()->!b.overlay.foreground && b.overlay.view!=null && b.overlay.view.isShown() && b.overlay.view.getText().toString().contains("测试字幕 B"));
+    shot("overlay-background");String line=b.liveLine;
+    expect("new line while background",()->!line.equals(b.liveLine) && b.overlay.view!=null && b.liveLine.contentEquals(b.overlay.view.getText()));
+    boolean showTranslation=b.overlay.prefs.getBoolean("translation",true);
+    try{
+      runOnMainSync(()->{
+        b.overlay.prefs.edit().putBoolean("translation",true).apply();
+        b.setLyrics("[00:00.00]测试原文");
+        b.translated="[00:00.10]测试译文";
+        b.translations=com.cvencent.fnmusic.zeekr.car.fnos.LrcParser.parse(b.translated);
+        b.overlay.run();
+      });
+      expect("overlay bilingual lines",()->b.overlay.view!=null && "测试原文\n测试译文".contentEquals(b.overlay.view.getText()) && b.overlay.view.getLineCount()==2);
+      shot("overlay-bilingual");
+      runOnMainSync(()->{b.overlay.prefs.edit().putBoolean("translation",false).apply();b.overlay.run();});
+      expect("overlay respects translation preference",()->b.overlay.view!=null && "测试原文".contentEquals(b.overlay.view.getText()));
+      runOnMainSync(()->{b.setLyrics("[59:59.00]测试未开始");b.overlay.run();});
+      expect("no stale line before lyrics",()->b.overlay.view==null && b.playing());
+    }finally{
+      runOnMainSync(()->{
+        b.overlay.prefs.edit().putBoolean("translation",showTranslation).apply();
+        b.translated="";b.translations=Collections.emptyList();b.setLyrics("");b.overlay.run();
+      });
+    }
+    expect("live overlay restored",()->b.overlay.view!=null && b.liveLine.contentEquals(b.overlay.view.getText()));
+    int originalSize=b.overlay.prefs.getInt("lyricSize",100),originalHeight=b.overlay.params.height;
+    try{
+      runOnMainSync(()->{b.overlay.prefs.edit().putInt("lyricSize",140).apply();b.overlay.run();});
+      expect("overlay resized while playing",()->b.overlay.view!=null && b.overlay.params.height==Math.round(64*d.scale*1.4f));
+    }finally{runOnMainSync(()->{b.overlay.prefs.edit().putInt("lyricSize",originalSize).apply();b.overlay.run();});}
+    expect("overlay size restored",()->b.overlay.view!=null && b.overlay.params.height==originalHeight);
+    int oldY=b.overlay.params.y;
+    runOnMainSync(()->{
+      View v=b.overlay.view;long start=SystemClock.uptimeMillis();
+      for(int action:new int[]{MotionEvent.ACTION_DOWN,MotionEvent.ACTION_MOVE,MotionEvent.ACTION_UP}){
+        MotionEvent ev=MotionEvent.obtain(start,start+action*30,action,180,action==MotionEvent.ACTION_DOWN?30:-80,0);
+        v.dispatchTouchEvent(ev);ev.recycle();
+      }
+    });
+    expect("overlay drag and position stored",()->b.overlay.params.y<oldY && b.overlay.prefs.contains("lyricY"));
+    int saved=b.overlay.params.y;
+    center.speak(0x2000002,new org.json.JSONObject());expect("pause clears overlay",()->b.overlay.view==null && !b.playing());
+    center.speak(0x2000001,new org.json.JSONObject());expect("resume restores overlay position",()->b.overlay.view!=null && Math.abs(b.overlay.params.y-saved)<=1);
+    runOnMainSync(()->{b.overlay.params.y=100000;b.overlay.clamp();});
+    if(b.overlay.params.y+b.overlay.params.height>b.overlay.lastHeight*.9f)throw new AssertionError("overlay overlaps bottom dock");
+    runOnMainSync(()->b.overlay.view.performLongClick());
+    expect("long press disables overlay",()->!b.overlay.enabled() && b.overlay.view==null && b.playing());
+    int priorMode=b.modeIndex();
+    center.speak(0x2000400,new org.json.JSONObject().put("modeType",1));
+    expect("background mode refuses unverified change",()->center.answer.contains("前台") && b.modeIndex()==priorMode && !b.overlay.foreground);
+    center.speak(0x2000010,new org.json.JSONObject());expect("official favorite applied",()->center.answer.equals("已收藏") && Boolean.TRUE.equals(b.favorite()));
+    center.speak(0x2000020,new org.json.JSONObject());expect("official heart removed",()->center.answer.equals("已取消收藏") && Boolean.FALSE.equals(b.favorite()));
+    runOnMainSync(()->{b.controls.pause();b.overlay.prefs.edit().remove("lyricX").remove("lyricY").apply();});
+    runOnMainSync(()->b.overlay.prefs.edit().remove("localOverlay").apply());
+  }
+  public void onCreate(Bundle args) {
+    super.onCreate(args);
+    fixture=args!=null && "local-library".equals(args.getString("fixture"));
+    dockTest=args!=null && "dock".equals(args.getString("fixture"));
+    centerTest=args!=null && "center".equals(args.getString("fixture"));
+    protocolTest=args!=null && "protocol".equals(args.getString("fixture"));
+    modeTest=args!=null && "mode".equals(args.getString("fixture"));
+    focusTest=args!=null && "focus".equals(args.getString("fixture"));
+    voiceListTest=args!=null && "voice-list".equals(args.getString("fixture"));
+    String key=args==null?"":args.getString("fixture","");
+    if(key.matches("intent-controls|voice-album|voice-history|voice-favorites|voice-downloads|voice-guards|voice-expiry|voice-chart|overlay-life|voice-background|session-probe"))extraFixture=key;
+    if(key.equals("widget-series")){protocolTest=true;repeatWidget=true;}
+    if(centerTest || protocolTest || modeTest || voiceListTest || !extraFixture.isEmpty())center.install();start();
+  }
+  boolean clears(View control, View dock) {
+    Rect bounds=new Rect(), strip=new Rect();
+    int[] origin=new int[2], climate=new int[2];control.getLocationOnScreen(origin);dock.getLocationOnScreen(climate);
+    return control.getGlobalVisibleRect(bounds) && dock.getGlobalVisibleRect(strip)
+        && bounds.height()==control.getHeight() && bounds.width()==control.getWidth()
+        && origin[1]>=0 && origin[1]+control.getHeight()<=climate[1];
+  }
+  void checkDock() throws Exception {
+    if(Deck.safeBottom(1080,12,0,0)!=130 || Deck.safeBottom(1080,12,168,0)!=168 ||
+       Deck.safeBottom(1080,12,168,168)!=0 || Deck.safeBottom(1080,12,60,60)!=70 ||
+       Deck.safeBottom(1440,14,0,0)!=202) throw new AssertionError("dock arithmetic");
+    Cockpit c=d.cockpit;
+    android.widget.TextView[] strip=new android.widget.TextView[1];
+    runOnMainSync(()->strip[0]=new android.widget.TextView(d.host));
+    android.widget.TextView dock=strip[0];
+    runOnMainSync(()->{
+      d.root.removeCallbacks(c.watch);c.active=true;c.manual=false;c.mode=Cockpit.HOME;
+      MusicSurface.Page home=new MusicSurface.Page();
+      for(String label:new String[]{"最近播放","漫游","暮色公路\n旅人","海岸线\n北岸乐队","夜行列车\n旅人"})
+        home.items.add(new MusicSurface.Entry(-1,1,label,new Rect(0,0,0,d.dp(64)),false));
+      c.drawPage(home);c.show();c.playState();
+      dock.setText("模拟车机底栏   ·   屏高 10%");dock.setTextColor(Color.WHITE);dock.setTextSize(18);
+      dock.setBackgroundColor(0xff332f39);dock.setGravity(Gravity.CENTER);dock.setClickable(true);
+      d.root.addView(dock,new android.widget.FrameLayout.LayoutParams(-1,Math.round(.10f*d.root.getHeight()),Gravity.BOTTOM));
+    });
+    expect("home and six playback targets clear climate bar",()->{
+      if(!clears(c.bar,dock)||!clears(c.meter,dock)||!clears(c.original,dock))return false;
+      for(int i=0;i<c.bar.getChildCount();i++)if(!clears(c.bar.getChildAt(i),dock))return false;
+      return c.meter.getBottom()<=c.bar.getTop() && c.play.isEnabled();
+    });
+    result.append("root "+d.root.getWidth()+"x"+d.root.getHeight()+" bar bottom="+c.bar.getBottom()+" overlay top="+dock.getTop()+"\n");
+    expect("blurred poster and glass controls",()->d.glass.road!=null && c.ambient.getDrawable()!=null && c.bar.getBackground() instanceof Glass.Pane && d.footer.getBackground() instanceof Glass.Pane && c.panorama!=null && c.panorama.getDrawable()!=null);
+    expect("active artwork and playback indicator",()->c.liveCover.isShown() && c.liveCover.getTag()==b.art && c.playingMark.isShown());
+    shot("dock-home");
+    int[] xy=new int[2];runOnMainSync(()->c.play.getLocationOnScreen(xy));
+    int x=xy[0]+c.play.getWidth()/2,y=xy[1]+c.play.getHeight()/2;
+    long now=SystemClock.uptimeMillis();
+    for(int action:new int[]{MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP}){
+      MotionEvent ev=MotionEvent.obtain(now,SystemClock.uptimeMillis(),action,x,y,0);ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+      sendPointerSync(ev);ev.recycle();
+    }
+    expect("touch pauses above dock",()->paused&&!b.playing()&&!c.playingMark.isShown());
+    runOnMainSync(()->{c.play.performClick();c.bar.getChildAt(0).performClick();});
+    expect("full player clears dock",()->resumed && d.full && clears(d.controls,dock)&&clears(d.seek,dock));
+    shot("dock-full");
+    runOnMainSync(()->d.tabs[1].performClick());
+    expect("lyrics clear dock",()->d.page==1 && clears(d.list,dock)&&clears(d.play,dock));
+    float initial=d.current.getTextSize();
+    runOnMainSync(()->{d.lyricPercent=125;d.pairedLyrics=false;d.motionEnabled=false;d.render();});
+    expect("larger lyrics and single column",()->d.current.getTextSize()>initial*1.2f && !d.cover.spinning && d.list.getLeft()==0 && clears(d.list,dock));
+    runOnMainSync(()->{
+      d.glass.enter(d.current,10,250);
+      if(d.glass.motion() || d.current.getAlpha()!=1f || d.current.getTranslationY()!=0)throw new AssertionError("motion off");
+      d.readDisplay();d.render();
+    });
+    runOnMainSync(()->d.tabs[2].performClick());
+    expect("queue clears dock",()->d.page==2 && clears(d.list,dock)&&clears(d.play,dock));
+    runOnMainSync(()->{d.expand.performClick();d.dockPercent=16;d.fit();});
+    expect("adjustable reserve",()->clears(c.bar,dock)&&c.bar.getBottom()<=Math.round(d.root.getHeight()*.84f));
+    runOnMainSync(()->{d.dockPercent=Deck.DEFAULT_DOCK;d.fit();c.original.performClick();});
+    expect("more keeps the car view",()->c.isShown() && !c.manual && d.menu!=null && d.menu.isShowing() && lookup(d.menu.getWindow().getDecorView(),"车机连接状态")!=null);
+    if(lookup(d.menu.getWindow().getDecorView(),"显示与歌词")==null)throw new AssertionError("display settings missing");
+    shot("dock-more");
+    runOnMainSync(()->((View)lookup(d.menu.getWindow().getDecorView(),"飞牛原版页面").getParent()).performClick());
+    expect("original full width and return",()->c.manual && d.returnCar.isShown() && d.flutter.getWidth()==d.root.getWidth()-d.insetRight && d.flutter.getTop()>=d.nativeHeader.getBottom() && clears(d.flutter,dock));
+    runOnMainSync(()->{d.returnCar.performClick();d.root.removeCallbacks(c.watch);});
+    expect("return to car",()->!c.manual && c.isShown() && !d.returnCar.isShown() && clears(c.bar,dock));
+    runOnMainSync(()->{c.nativePage();d.host.onBackPressed();d.root.removeCallbacks(c.watch);});
+    if(!b.vehicleLyrics().contains("第二段"))throw new AssertionError("full LRC to vehicle");
+    expect("system back to car",()->!c.manual && c.isShown());
+    runOnMainSync(()->c.original.performLongClick());
+    expect("long press opens dock options",()->!d.host.hasWindowFocus());
+    expect("dock menu above climate bar",()->d.menu!=null && d.menu.panel.getBackground() instanceof Glass.Pane && clears(d.menu.panel,dock) && lookup(d.menu.panel,"12%（默认）")!=null);
+    shot("dock-settings");
+    runOnMainSync(()->{d.menu.dismiss();d.displayOptions();});
+    expect("display options above climate bar",()->d.menu!=null && clears(d.menu.panel,dock) && lookup(d.menu.panel,"歌词字号")!=null);
+    shot("display-options");
+    runOnMainSync(()->((View)lookup(d.menu.panel,"歌词字号").getParent()).performClick());
+    expect("lyric sizes visible",()->d.menu!=null && lookup(d.menu.panel,"140%")!=null && clears(d.menu.panel,dock));
+    runOnMainSync(()->{d.menu.dismiss();b.overlay.settings(d);});
+    expect("overlay options above climate bar",()->d.menu!=null && lookup(d.menu.panel,"跟随车机")!=null && lookup(d.menu.panel,"独立浮窗")!=null && clears(d.menu.panel,dock));
+    shot("lyric-options");
+    runOnMainSync(()->d.menu.dismiss());
+  }
   View lookup(View v,String label){
     if(v.getVisibility()!=View.VISIBLE)return null;
     if(v instanceof android.widget.TextView && label.contentEquals(((android.widget.TextView)v).getText()))return v;
@@ -33,8 +711,12 @@ public final class DriveChecks extends Instrumentation {
     return null;
   }
   void click(String label) throws Exception {
-    expect("available "+label,()->lookup(d.cockpit,label)!=null);
-    runOnMainSync(()->{View v=lookup(d.cockpit,label);while(v!=null && !v.isClickable())v=(View)v.getParent();if(v!=null)v.performClick();});
+    // Resolve and dispatch in the same UI turn so a redraw cannot detach the target in between.
+    expect("click "+label,()->{
+      View v=lookup(d.cockpit,label);
+      while(v!=null && !v.isClickable() && v.getParent() instanceof View)v=(View)v.getParent();
+      return v!=null && v.isClickable() && v.isEnabled() && v.isShown() && v.performClick();
+    });
   }
   void library() throws Exception {
     expect("isolated library fixture",()->{b=OemBridge.live;return b!=null && (d=b.screen)!=null && d.cockpit!=null && d.cockpit.isShown() && d.cockpit.mode==Cockpit.HOME && lookup(d.cockpit,"暮色公路")!=null && lookup(d.cockpit,"沿海日记")!=null;});
@@ -43,15 +725,53 @@ public final class DriveChecks extends Instrumentation {
     click("全部歌曲");expect("all songs",()->c.mode==Cockpit.TRACKS && lookup(c,"海岸线")!=null);shot("tracks22");
     click("歌单");expect("playlists",()->c.mode==Cockpit.SETS && c.goal==0 && lookup(c,"沿海自驾")!=null);shot("sets22");
     click("沿海自驾");expect("playlist detail",()->c.mode==Cockpit.DETAIL && lookup(c,"播放全部")!=null && lookup(c,"海岸线")!=null);shot("detail22");
-    click("下一页  ›");expect("page forward",()->c.mode==Cockpit.DETAIL && lookup(c,"夜行列车")!=null);
+    // Keep a paused mini player on screen so its play button competes with the playlist header.
+    click("海岸线");
+    expect("second track before paging",()->{
+      if(!b.playing() || !b.title.equals("海岸线") || b.position()<=800 || !c.play.isEnabled() || !c.play.isShown())return false;
+      if(!c.play.performClick())throw new AssertionError("mini player pause not dispatched");
+      return true;
+    });
+    expect("paused mini player before paging",()->!b.queueBusy() && b.state!=null && b.state.getState()==STATE_PAUSED && c.current.has("播放"));
+    // The Flutter viewport can expose only two songs below the playlist header at high density.
+    LinkedHashSet<String> visited=new LinkedHashSet<>();
+    for(int turn=0;turn<16;turn++){
+      String[] before={""};
+      runOnMainSync(()->{
+        before[0]=c.current.key();
+        for(MusicSurface.Entry e:c.tracks(c.current))if(lookup(c,e.title())!=null)visited.add(e.title());
+        result.append("playlist rows seen="+visited+"\n");
+      });
+      if(visited.contains("海风"))break;
+      click("下一页  ›");
+      expect("page forward",()->c.mode==Cockpit.DETAIL && !c.fingerprint.isEmpty() && !c.displayed.isEmpty() && !before[0].equals(c.current.key()));
+      shot("detail-page-"+turn);
+    }
+    if(!new ArrayList<>(visited).equals(Arrays.asList("暮色公路","海岸线","沿海日记","潮汐","北岸来信","山海之间","余晖","风的去向","晚霞","灯塔","渡口","夜行列车","启程","雾中的桥","清晨","海风")))throw new AssertionError("incomplete playlist "+visited);
+    runOnMainSync(()->{
+      MusicSurface.Page page=c.current;
+      result.append("last page: play="+(page.action("播放")!=null)+" collection="+(page.collectionAction("播放")!=null)+" prior track="+b.title+"\n");
+    });
+    runOnMainSync(()->{c.playCollection("播放");b.search("暂停播放",null);});
+    long cancelled=SystemClock.elapsedRealtime();
+    expect("pause cancels pending playlist",()->SystemClock.elapsedRealtime()-cancelled>850 && c.pendingPlay.isEmpty() && b.state.getState()==STATE_PAUSED && b.title.equals("海岸线"));
     click("播放全部");expect("official playlist playback",()->b.playing() && b.title.equals("暮色公路") && b.position()>800);
+    result.append("playlist restored phase="+c.restorePhase+" steps="+c.restoreSteps+" first="+b.title+"\n");
     expect("artist and live caption separated",()->b.artist.equals("旅人") && b.liveLine.startsWith("测试字幕 A") && b.liveLine.contentEquals(c.by.getText()));
     click("搜索");expect("search box ready",()->c.nav[2].isSelected() && c.query.isShown() && c.query.hasFocus());expect("search keyboard",()->c.mode==Cockpit.SEARCH && c.goal==0 && c.query.isShown() && c.query.hasFocus());
     runOnMainSync(()->{c.query.setText("Drive");c.submit();});
-    expect("host search results",()->c.isShown() && c.mode==Cockpit.SEARCH && lookup(c,"海岸线")!=null);shot("search22");
+    expect("host search results",()->c.isShown() && c.mode==Cockpit.SEARCH && lookup(c,"海岸线")!=null);
+    if(android.os.Build.VERSION.SDK_INT>=30){
+      expect("results clear keyboard",()->c.getRootWindowInsets()!=null && !c.getRootWindowInsets().isVisible(WindowInsets.Type.ime()));
+      shot("search22");
+      runOnMainSync(()->{c.query.requestFocus();c.keyboard(true);});
+      expect("search keyboard can reopen",()->c.getRootWindowInsets().isVisible(WindowInsets.Type.ime()));
+      runOnMainSync(()->c.keyboard(false));
+    }else shot("search22");
     click("海岸线");expect("search to host playback",()->b.playing() && b.title.equals("海岸线") && b.position()>1400 && c.song.getText().toString().equals(b.title));
     runOnMainSync(()->c.bar.getChildAt(0).performClick());expect("player",()->d.full && d.getWidth()==d.root.getWidth());
     expect("cover background and record",()->b.art!=null && d.backdrop.getDrawable()!=null && d.cover.spinning && d.cover.record.getRotation()>0);
+    expect("artist stays above live caption",()->d.credits.isShown() && d.credits.getText().toString().contains("北岸乐队") && d.credits.getBottom()<=d.artist.getTop() && d.glass.album!=null);
     shot("full22");
     expect("track B subtitle and artist",()->b.liveLine.startsWith("测试字幕 B") && b.artist.equals("北岸乐队") && !b.previousLine.contains("字幕 A") && b.liveLine.contentEquals(d.artist.getText()));
     runOnMainSync(()->d.tabs[1].performClick());
@@ -92,7 +812,13 @@ public final class DriveChecks extends Instrumentation {
     h.post(probe);
     boolean ok = pass.await(40, TimeUnit.SECONDS); h.removeCallbacks(probe);
     if (!ok) {
-      if(fixture && d!=null){Cockpit c=d.cockpit;result.append("mode="+c.mode+" goal="+c.goal+" steps="+c.steps+" original="+c.manual+" focused="+c.query.hasFocus()+" shown="+c.isShown()+" hostSearch="+c.current.search()+"\n");shot("failure22");}
+      if(protocolTest && b!=null)result.append("queue target="+selected+" active="+b.activeId()+" title="+b.title+" published="+center.title+" callback="+center.widgetCode+" requests="+center.requests+" owner="+center.owner+" status="+b.status+" events="+EventLog.recent()+"\n");
+      if(!extraFixture.isEmpty() && d!=null)result.append("fixture="+extraFixture+" mode="+d.cockpit.mode+" focus="+d.host.hasWindowFocus()+" reply="+center.answer+" requests="+center.requests+" events="+EventLog.recent()+"\n");
+      if(modeTest && d!=null)runOnMainSync(()->{try{MusicSurface.Page p=d.cockpit.surface.snapshot();for(MusicSurface.Entry e:p.items)if(e.tap() && (e.rect.centerY()>p.height*.70 || e.label.contains(" · ")))result.append(e.rect.toShortString()+" "+e.label.replace('\n','|')+"\n");}catch(Exception ignored){}});
+      if(modeTest && b!=null)result.append("mode="+b.modeIndex()+" busy="+b.queueBusy()+" title="+b.title+" widget="+center.widgetCode+" reply="+center.answer+" queue="+b.queue.size()+" events="+EventLog.recent()+"\n");
+      if(voiceListTest && d!=null)runOnMainSync(()->{Cockpit c=d.cockpit;result.append("playlist mode="+c.mode+" detail="+c.detail+" answer="+center.answer+" title="+b.title+" count="+center.queueCount+" requests="+center.requests+" status="+b.status+" events="+EventLog.recent()+"\n");for(MusicSurface.Entry e:c.current.items)if(!e.label.isEmpty())result.append(e.label.replace('\n','|')+" ");result.append("\n");});
+      if(centerTest && d!=null){Cockpit c=d.cockpit;result.append("position="+b.position()+" state="+(b.state==null?-1:b.state.getState())+" source="+center.owner+" requests="+center.requests+" status="+b.status+" submitted="+c.submitted+" events="+EventLog.recent()+"\n");result.append("mode="+c.mode+" manual="+c.manual+" query="+c.query.getText()+" reply="+center.answer+" title="+b.title+" lyric="+b.liveLine+" rows="+c.tracks(c.current).size()+" queue="+b.queue.size()+"\n");for(MusicSurface.Entry row:c.tracks(c.current))result.append(row.label+"\n");shot("failure-center");}
+      if(fixture && d!=null){Cockpit c=d.cockpit;result.append("title="+b.title+" playing="+b.playing()+" pending="+c.pendingPlay+" events="+EventLog.recent()+"\n");runOnMainSync(()->{for(MusicSurface.Entry e:c.current.items)if(e.label.matches("播放|暂停|随机"))result.append(e.label+" "+e.rect.toShortString()+" tap="+e.tap()+"\n");});result.append("mode="+c.mode+" goal="+c.goal+" steps="+c.steps+" original="+c.manual+" focused="+c.query.hasFocus()+" shown="+c.isShown()+" hostSearch="+c.current.search()+"\n");shot("failure22");}
       throw new AssertionError(label);
     }
     result.append(label).append(" OK ").append(SystemClock.elapsedRealtime()-started).append(" ms\n");
@@ -110,7 +836,7 @@ public final class DriveChecks extends Instrumentation {
     do {
       // Playback advances every 300 ms. Wait for a composed frame, not accessibility silence.
       CountDownLatch frame = new CountDownLatch(1);
-      runOnMainSync(() -> {Deck screen=OemBridge.live.screen;if(screen!=null)screen.postOnAnimationDelayed(frame::countDown, fixture ? 2100 : 420);else frame.countDown();});
+      runOnMainSync(() -> {Deck screen=OemBridge.live.screen;if(screen!=null)screen.root.postOnAnimationDelayed(frame::countDown, fixture ? 550 : 420);else frame.countDown();});
       if(OemBridge.live.screen==null)throw new AssertionError("host window closed");
       if (!frame.await(8, TimeUnit.SECONDS)) throw new AssertionError("frame timeout");
       image = getUiAutomation().takeScreenshot();
@@ -134,8 +860,8 @@ public final class DriveChecks extends Instrumentation {
     image.recycle();
   }
   void state(boolean play) {
-    session.setPlaybackState(new PlaybackStateCompat.Builder().setActions(ACTION_SEEK_TO|ACTION_SKIP_TO_QUEUE_ITEM|ACTION_PLAY|ACTION_PAUSE|ACTION_SKIP_TO_NEXT|ACTION_SKIP_TO_PREVIOUS|ACTION_SET_REPEAT_MODE)
-      .setActiveQueueItemId(1).setState(play?STATE_PLAYING:STATE_PAUSED,42000,play?1:0).build());
+    session.setPlaybackState(new PlaybackStateCompat.Builder().setActions(ACTION_SEEK_TO|ACTION_SKIP_TO_QUEUE_ITEM|ACTION_PLAY|ACTION_PAUSE|ACTION_SKIP_TO_NEXT|ACTION_SKIP_TO_PREVIOUS|ACTION_SET_REPEAT_MODE|ACTION_SET_RATING)
+      .setActiveQueueItemId(selected==2?2:1).setState(play?STATE_PLAYING:STATE_PAUSED,42000,play?1:0).build());
   }
   void metadata(boolean second) {
     MediaMetadataCompat.Builder m = new MediaMetadataCompat.Builder().putString(METADATA_KEY_MEDIA_ID,second?"b":"a")
@@ -148,16 +874,20 @@ public final class DriveChecks extends Instrumentation {
     try {
       Context ctx = getTargetContext();
       ctx.startActivity(new Intent().setClassName(ctx,"com.trim.music.SplashActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+      if(!extraFixture.isEmpty()){getUiAutomation();extendedCheck();code=Activity.RESULT_OK;return;}
+      if(voiceListTest){getUiAutomation();namedListCheck();code=Activity.RESULT_OK;return;}
+      if(focusTest){getUiAutomation();focusCheck();code=Activity.RESULT_OK;return;}
+      if(modeTest){getUiAutomation();modeCheck();code=Activity.RESULT_OK;return;}
+      if(centerTest){getUiAutomation();centerCheck();code=Activity.RESULT_OK;return;}
       if(fixture){getUiAutomation();library();code=Activity.RESULT_OK;return;}
       // Stop if this is not the blank login screen of the test device.
       android.app.UiAutomation ui = getUiAutomation();
       long until = SystemClock.elapsedRealtime()+45000;
-      while (emptyLogin(ui.getRootInActiveWindow()) < 3) {
+      while (!dockTest && !protocolTest && emptyLogin(ui.getRootInActiveWindow()) < 3) {
         if (SystemClock.elapsedRealtime()>until) throw new AssertionError("blank login screen required");
         ui.waitForIdle(500, 5000);
       }
-      result.append("blank login inputs OK\n");
-      shot("login");
+      if (!dockTest && !protocolTest) {result.append("blank login inputs OK\n"); shot("login");}
       expect("official host, controller and split", () -> { b=OemBridge.live; return b!=null && (d=b.screen)!=null && b.controls!=null && d.isShown() && d.getWidth()>0 && d.flutter.getWidth()+d.getWidth()==d.root.getWidth(); });
       try (java.io.InputStream in=ctx.getAssets().open("zeekr-road.png")) {
         BitmapFactory.Options opts=new BitmapFactory.Options(); opts.inSampleSize=4; Bitmap road=BitmapFactory.decodeStream(in,null,opts);
@@ -166,17 +896,22 @@ public final class DriveChecks extends Instrumentation {
       runOnMainSync(() -> {
         session=new MediaSessionCompat(ctx,"test-session");
         session.setCallback(new MediaSessionCompat.Callback(){
-          public void onPause(){ paused=true; state(false); }
+          public void onPause(){ ++pauses;if(dropPause){dropPause=false;return;} paused=true; state(false); }
           public void onPlay(){ resumed=true; state(true); }
-          public void onSkipToQueueItem(long id){selected=id;}
+          public void onSkipToQueueItem(long id){++selections;selected=id;if(protocolTest){metadata(id==2);state(true);}}
+          public void onSetRepeatMode(int mode){session.setRepeatMode(mode);}
+          public void onSetRating(RatingCompat r){session.setMetadata(new MediaMetadataCompat.Builder(session.getController().getMetadata()).putRating(METADATA_KEY_USER_RATING,r).build());}
           public void onSkipToNext(){next=true;}
           public void onSkipToPrevious(){previous=true;}
           public void onSeekTo(long value){seek=value;}
         });
         session.setQueue(Arrays.asList(new QueueItem(new MediaDescriptionCompat.Builder().setTitle("暮色公路").setSubtitle("旅人").setMediaId("a").build(),1),new QueueItem(new MediaDescriptionCompat.Builder().setTitle("海岸线").setSubtitle("旅人").setMediaId("b").build(),2)));
+        if(protocolTest)session.setRatingType(RatingCompat.RATING_HEART);
         b.bind(this,session); metadata(false); state(true);
       });
       expect("metadata, art and progress", () -> b.art!=null && d.title.getText().toString().equals("暮色公路") && b.position()>42250 && d.seek.getProgress()>0 && d.cover.getHeight()>0);
+      if (protocolTest) {if(repeatWidget)widgetSeries();else protocolCheck();code=Activity.RESULT_OK;return;}
+      if (dockTest) {checkDock();code=Activity.RESULT_OK;return;}
       shot("player");
       runOnMainSync(() -> d.play.performClick()); expect("pause", () -> paused && !b.playing());
       runOnMainSync(() -> d.play.performClick()); expect("resume", () -> resumed && b.playing());

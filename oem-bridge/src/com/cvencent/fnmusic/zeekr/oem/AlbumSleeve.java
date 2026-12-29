@@ -66,20 +66,21 @@ final class AlbumSleeve extends FrameLayout {
   }
   // Downsample before applying two short box filters. Never blur a full-size texture per frame.
   static Bitmap ambient(Bitmap src){
-    Bitmap small=Bitmap.createBitmap(48,48,Bitmap.Config.ARGB_8888);
-    int edge=Math.min(src.getWidth(),src.getHeight()),x=(src.getWidth()-edge)/2,y=(src.getHeight()-edge)/2;
-    new Canvas(small).drawBitmap(src,new Rect(x,y,x+edge,y+edge),new Rect(0,0,48,48),new Paint(Paint.FILTER_BITMAP_FLAG));
-    int[] a=new int[48*48],b=new int[a.length];small.getPixels(a,0,48,0,0,48,48);
+    float ratio=80f/Math.max(src.getWidth(),src.getHeight());
+    int w=Math.max(1,Math.round(src.getWidth()*ratio)),h=Math.max(1,Math.round(src.getHeight()*ratio));
+    Bitmap small=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
+    new Canvas(small).drawBitmap(src,null,new Rect(0,0,w,h),new Paint(Paint.FILTER_BITMAP_FLAG));
+    int[] a=new int[w*h],b=new int[a.length];small.getPixels(a,0,w,0,0,w,h);
     for(int pass=0;pass<4;pass++){
-      for(int i=0;i<48;i++)for(int j=0;j<48;j++){
+      for(int i=0;i<h;i++)for(int j=0;j<w;j++){
         int red=0,green=0,blue=0;
         for(int k=-3;k<=3;k++){
-          int color=a[i*48+Math.max(0,Math.min(47,j+k))];red+=Color.red(color);green+=Color.green(color);blue+=Color.blue(color);
+          int color=a[i*w+Math.max(0,Math.min(w-1,j+k))];red+=Color.red(color);green+=Color.green(color);blue+=Color.blue(color);
         }
-        b[j*48+i]=Color.rgb(red/7,green/7,blue/7);
+        b[j*h+i]=Color.rgb(red/7,green/7,blue/7);
       }
-      int[] t=a;a=b;b=t;
+      int[] t=a;a=b;b=t;int swap=w;w=h;h=swap;
     }
-    small.setPixels(a,0,48,0,0,48,48);return small;
+    small.setPixels(a,0,w,0,0,w,h);return small;
   }
 }

@@ -33,7 +33,7 @@ for i, name in enumerate(['暮色公路', '海岸线', '沿海日记', '潮汐',
                                       sampleRate=44100, channel=2, channels=2, codec='mp3', bitDepth=16)))
 playlists = [dict(name=name, guid=guid(40+i), playlistGUID=guid(40+i), coverId=guid(i),
                   trackCount=16, count=16, description='本地测试歌单', user=user, creator=user, isFavorite=False)
-             for i, name in enumerate(['沿海自驾', '落日时分', '通勤路上', '周末出发'])]
+             for i, name in enumerate(['沿海自驾', '落日时分榜', '通勤路上', '周末出发'])]
 
 
 def response(path, query):

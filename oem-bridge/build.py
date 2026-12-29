@@ -28,13 +28,12 @@ def run(cmd, env=None):
 
 
 def find_sdk():
-    for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
-        if os.environ.get(key):
-            return Path(os.environ[key])
-    for p in (Path("D:/AndroidSdk"), Path.home() / "AppData/Local/Android/Sdk"):
-        if p.is_dir():
+    candidates = [Path(os.environ[k]) for k in ("ANDROID_HOME", "ANDROID_SDK_ROOT") if os.environ.get(k)]
+    candidates.extend([Path("D:/AndroidSdk"), Path.home() / "AppData/Local/Android/Sdk"])
+    for p in candidates:
+        if (p / 'platforms/android-35/android.jar').is_file() and (p / 'build-tools/35.0.0/d8.bat').is_file():
             return p
-    raise SystemExit("Set ANDROID_HOME to your Android SDK directory")
+    raise SystemExit("Set ANDROID_HOME to an Android SDK with platform 35 and build-tools 35.0.0")
 
 
 def find_aar(artifact: str, version: str, env_var: str):
@@ -126,6 +125,9 @@ def main():
     run([bt / "d8.bat", "--min-api", "24", "--output", dexout]
         + sorted(str(p) for p in classes.rglob("*.class")))
     bridge_dex = dexout / "classes.dex"
+    # Compile tests against these classes before the lengthy host rebuild.
+    if args.checks:
+        build_checks(work, sdk, bt, props, classpath, classes)
 
     # 2. Decode only the official Android shell.
     decoded = work / "app"
@@ -134,8 +136,8 @@ def main():
     # Draw Android controls while the Flutter surface is warming up on cold start.
     delegate = decoded / 'smali_classes2/io/flutter/embedding/android/FlutterActivityAndFragmentDelegate.smali'
     patch(delegate, '    invoke-direct {p0, p1}, Lio/flutter/embedding/android/FlutterActivityAndFragmentDelegate;->delayFirstAndroidViewDraw(Lio/flutter/embedding/android/FlutterView;)V', '    nop    # draw the native pane immediately')
-    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113019')
-    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.1')
+    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113021')
+    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.3')
     app_smali = decoded / "smali_classes2/com/trim/music/App.smali"
     patch(
         app_smali,
@@ -160,6 +162,9 @@ def main():
         "    invoke-static {p0}, Lcom/cvencent/fnmusic/zeekr/oem/OemBridge;->onAudioService(Ljava/lang/Object;)V",
     )
 
+    built = '    .line 182\n    move-result-object v0\n\n    .line 183\n    return-object v0'
+    patch(audio_smali, built, built.replace('    return-object v0',
+        '    invoke-static {v0}, Lcom/cvencent/fnmusic/zeekr/oem/OemBridge;->quiet(Landroid/app/Notification;)V\n    return-object v0'))
     destroy = '.method public onDestroy()V\n    .locals 4'
     patch(audio_smali, destroy, destroy + '\n    invoke-static {p0}, Lcom/cvencent/fnmusic/zeekr/oem/OemBridge;->release(Ljava/lang/Object;)V')
     manifest = decoded / "AndroidManifest.xml"
@@ -178,11 +183,38 @@ def main():
     return-void
 .end method
 '''
+        if screen == 'MainActivity':
+            if '.method public onBackPressed()V' in body:
+                raise SystemExit('Unexpected host back implementation')
+            body += '''
+.method public onBackPressed()V
+    .locals 1
+    invoke-static {p0}, Lcom/cvencent/fnmusic/zeekr/oem/OemBridge;->back(Landroid/app/Activity;)Z
+    move-result v0
+    if-eqz v0, :host_back
+    return-void
+    :host_back
+    invoke-super {p0}, Lcom/trim/trim_base_plugin/orientation/OrientationFlutterActivity;->onBackPressed()V
+    return-void
+.end method
+'''
         activity.write_text(body, encoding='utf-8')
         name = 'android:name="com.trim.music.' + screen + '"'
         text = text.replace(name, name + ' android:screenOrientation="sensorLandscape"', 1)
     text = text.replace('<queries>', '<queries>\n        <package android:name="com.zeekr.mediacenter"/>', 1)
     text = text.replace('</application>', '<activity android:exported="false" android:screenOrientation="sensorLandscape" android:theme="@android:style/Theme.Translucent.NoTitleBar" android:name="com.cvencent.fnmusic.zeekr.oem.Picker"/>\n    </application>', 1)
+    voice = ('<activity android:name="com.cvencent.fnmusic.zeekr.oem.OemBridge$VoiceEntry" '
+             'android:theme="@android:style/Theme.NoDisplay" android:exported="true" android:noHistory="true" '
+             'android:taskAffinity="" android:excludeFromRecents="true">'
+             '<intent-filter><action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH"/>'
+             '<action android:name="android.intent.action.MEDIA_SEARCH"/>'
+             '<category android:name="android.intent.category.DEFAULT"/></intent-filter></activity>')
+    text = text.replace('</application>', voice + '\n    </application>', 1)
+    receiver = ('<receiver android:name="com.cvencent.fnmusic.zeekr.oem.OemBridge$Recovery" '
+                'android:exported="false"><intent-filter>'
+                '<action android:name="com.trim.music.action.OEM_RECOVER"/>'
+                '</intent-filter></receiver>')
+    text = text.replace('</application>', receiver + '\n    </application>', 1)
     shutil.copyfile(ROOT / 'assets/road.png', decoded / 'assets/zeekr-road.png')
     meta = '<meta-data android:name="ZeekrMediaClientSupport" android:resource="@xml/zeekr_media_config" />'
     if meta not in text:
@@ -217,8 +249,6 @@ def main():
     run([bt / "zipalign.exe", "-f", "-p", "4", unsigned, aligned])
 
     sign(bt, props, aligned, out)
-    if args.checks:
-        build_checks(work, sdk, bt, props, classpath, classes)
 
 
 def build_checks(work, sdk, bt, props, classpath, classes):
@@ -227,7 +257,7 @@ def build_checks(work, sdk, bt, props, classpath, classes):
         test_classes = checks / 'classes'
         test_classes.mkdir(exist_ok=True)
         android = sdk / 'platforms/android-35/android.jar'
-        run(['javac', '--release', '8', '-encoding', 'UTF-8', '-cp', classpath + os.pathsep + str(classes), '-d', test_classes, ROOT / 'checks/DriveChecks.java'])
+        run(['javac', '--release', '8', '-encoding', 'UTF-8', '-cp', classpath + os.pathsep + str(classes), '-d', test_classes] + sorted(str(p) for p in (ROOT / 'checks').glob('*.java')))
         run([bt / 'd8.bat', '--min-api', '26', '--output', checks] + sorted(str(p) for p in test_classes.rglob('*.class')))
         test = checks / 'test.apk'
         run([bt / 'aapt2.exe', 'link', '-I', android, '--manifest', ROOT / 'checks/AndroidManifest.xml', '-o', test])

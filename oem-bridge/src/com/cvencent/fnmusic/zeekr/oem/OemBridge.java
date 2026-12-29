@@ -27,9 +27,53 @@ public final class OemBridge {
   final ExecutorService io = Executors.newSingleThreadExecutor();
   private Object owner;
   private CarMediaLink link;
+  NetworkResume network;
+  void resumeOwner(NetworkResume source){
+    String interrupted=id;
+    int serial=playSerial;
+    if(link!=null)link.ifOwner(()->{
+      if(serial==playSerial && network==source && source.online && interrupted.equals(id) && can(ACTION_PLAY) && state.getState()==STATE_ERROR){
+        EventLog.log("网络","网络已恢复，尝试续播当前曲目");controls.play();
+      }
+    });
+  }
   private MediaControllerCompat controller;
   private MediaControllerCompat.Callback callback;
   private RequestMatch pending;
+  private boolean dispatched;
+  private String selectedId="";
+  private VoiceChoices choices;
+  void cancelVoice(){
+    choices=null;
+    if(pending!=null){
+      if(link!=null)link.finishSearch(pending.ticket,"已取消点歌");
+      pending=null;
+    }
+  }
+  void dispatched(RequestMatch req){if(pending(req))dispatched=true;}
+  void offer(RequestMatch req,VoiceChoices rows){
+    if(!pending(req) || req.ticket==0)return;
+    choices=rows;pending=null;
+    try{link.respond(req.ticket,"-10000","",rows.ids(),rows.payload(ctx.getPackageName()));}
+    catch(org.json.JSONException invalid){choices=null;link.finishSearch(req.ticket,"无法发送候选歌曲");}
+  }
+  String collectionStart;
+  private String playlistFirst="";
+  private long playlistPosition;
+  void playlistDispatched(RequestMatch req,String first){
+    if(!pending(req))return;
+    playlistFirst=first;
+    playlistPosition=position();
+    collectionStart=playing()?id:null;
+    dispatched=true;
+  }
+  private boolean matchesPlayback(RequestMatch req){
+    if(!playlistFirst.isEmpty()){
+      return !id.isEmpty() && title.equals(playlistFirst) &&
+          (!id.equals(collectionStart) || position()+500<playlistPosition);
+    }
+    return collectionStart!=null ? !id.isEmpty() && !id.equals(collectionStart) : req.accepts(title,artist,album);
+  }
   private long revision;
   private Uri cover;
   private String raw = "";
@@ -62,8 +106,29 @@ public final class OemBridge {
   PlaybackStateCompat state;
   Deck screen;
   int repeat, shuffle;
+  NativeQueue nativeQueue;
+  List<QueueItem> sessionQueue=Collections.emptyList();
+  boolean searching(){return pending!=null && pending(pending);}
+  boolean voiceBusy(){return searching() || choices!=null && SystemClock.elapsedRealtime()<choices.expires;}
+  boolean queueBusy(){return nativeQueue!=null && nativeQueue.busy();}
+  long activeId(){return nativeQueue!=null && nativeQueue.usingRows()?nativeQueue.currentId():state==null?-1:state.getActiveQueueItemId();}
+  int modeIndex(){return nativeQueue!=null?nativeQueue.mode:shuffle>0?2:repeat==1?1:repeat==2?0:3;}
 
-  private OemBridge(Context context) { ctx = context.getApplicationContext(); }
+  final LyricWindow overlay;
+  private OemBridge(Context context) { ctx = context.getApplicationContext();overlay=new LyricWindow(this); }
+  final TreeMap<Long,String> receivedLines=new TreeMap<>();
+  String vehicleLyrics(){
+    if(!raw.isEmpty())return raw;
+    if(liveLine.isEmpty())return "";
+    long stamp=Math.max(0,lastPosition);
+    receivedLines.put(stamp,liveLine.substring(0,Math.min(liveLine.length(),512)).replace('\n',' '));
+    while(receivedLines.size()>100)receivedLines.pollFirstEntry();
+    StringBuilder text=new StringBuilder();
+    for(Map.Entry<Long,String> e:receivedLines.entrySet()){
+      long ms=e.getKey();text.append(String.format(Locale.ROOT,"[%02d:%02d.%03d]",ms/60000,(ms/1000)%60,ms%1000)).append(e.getValue()).append('\n');
+    }
+    return text.toString();
+  }
   public static void attach(Context context) {
     if (live != null) return;
     live = new OemBridge(context);
@@ -78,12 +143,94 @@ public final class OemBridge {
       public void onActivityDestroyed(Activity a) {
         if (live.screen != null && live.screen.getContext() == a) live.screen = null;
       }
-      public void onActivityStarted(Activity a) {}
+      public void onActivityStarted(Activity a) {if(a.getClass().getName().equals("com.trim.music.MainActivity")){live.overlay.foreground=true;live.overlay.hide();}}
       public void onActivityResumed(Activity a) {}
       public void onActivityPaused(Activity a) {}
-      public void onActivityStopped(Activity a) {}
+      public void onActivityStopped(Activity a) {if(live.screen!=null && live.screen.host==a){live.overlay.foreground=false;live.overlay.run();}}
       public void onActivitySaveInstanceState(Activity a, Bundle b) {}
     });
+  }
+  public static void quiet(Notification notification) {
+    if(notification==null)return;
+    notification.flags|=Notification.FLAG_ONLY_ALERT_ONCE;
+    notification.defaults=0;notification.sound=null;notification.vibrate=null;
+    notification.priority=Notification.PRIORITY_LOW;notification.fullScreenIntent=null;
+    if(notification.actions!=null)for(Notification.Action action:notification.actions){
+      if(action==null || action.title==null)continue;
+      switch(action.title.toString().trim().toLowerCase(Locale.ROOT)){
+        case "previous": case "skip to previous": action.title="上一首";break;
+        case "next": case "skip to next": action.title="下一首";break;
+        case "pause":action.title="暂停";break;
+        case "play":action.title="播放";break;
+        case "stop":action.title="停止";break;
+      }
+    }
+  }
+  private int playSerial;
+  void beforePlay(Runnable action){
+    RequestMatch request=pending;
+    beforePlay(action,error->{
+      if(request!=null)endRequest(request,error);
+      else if(!error.equals("播放请求已取消"))toast(error);
+    });
+  }
+  void beforePlay(Runnable action,java.util.function.Consumer<String> rejected){
+    int serial=++playSerial;
+    CarMediaLink active=link;
+    if(active==null){action.run();return;}
+    active.beforePlay(granted->{
+      if(active!=link || serial!=playSerial){rejected.accept("播放请求已取消");return;}
+      if(!granted){rejected.accept("车机未确认切换到飞牛音乐");return;}
+      action.run();
+    });
+  }
+  void skip(boolean forward){
+    if(controls==null)return;
+    beforePlay(()->{
+      if(controls==null)return;
+      if(forward)controls.skipToNext();else controls.skipToPrevious();
+    });
+  }
+  void cancelStart(){
+    ++playSerial;
+    if(link!=null)link.cancelStart();
+    if(nativeQueue!=null)nativeQueue.cancelSelection();
+  }
+  private int pauseGeneration;
+  boolean pauseAvailable(){
+    return playing() || (state!=null && state.getState()==STATE_BUFFERING && can(ACTION_PAUSE));
+  }
+  void pausePlayback(){
+    pauseRequested();
+    if(controls==null)return;
+    int generation=++pauseGeneration,serial=playSerial;
+    String track=id;
+    MediaControllerCompat.TransportControls target=controls;
+    long until=SystemClock.elapsedRealtime()+2400;
+    target.pause();
+    // The host may drop a pause during the first HLS buffer transition. Only
+    // retry an unacknowledged pause on the same transport and the same track.
+    main.postDelayed(new Runnable(){
+      int retries;
+      public void run(){
+        if(generation!=pauseGeneration || serial!=playSerial || target!=controls || track.isEmpty() ||
+            !track.equals(id) || !pauseAvailable() || SystemClock.elapsedRealtime()>until)return;
+        target.pause();
+        if(++retries<2)main.postDelayed(this,750);
+      }
+    },450);
+  }
+  void pauseRequested(){
+    ++searchSerial;cancelVoice();cancelStart();
+    if(screen!=null && screen.cockpit!=null)screen.cockpit.pendingPlay="";
+    if(network!=null)network.cancel();
+  }
+  public static boolean back(Activity host) {
+    Deck d=live==null?null:live.screen;
+    if(d==null || d.host!=host || d.cockpit==null)return false;
+    if(d.cockpit.manual){d.cockpit.resumeCar();return true;}
+    if(d.full){d.toggle();return true;}
+    return false;
   }
   public static void onAudioService(Object service) {
     try {
@@ -93,11 +240,59 @@ public final class OemBridge {
       EventLog.log("MEDIA", "无法连接播放服务 " + e.getClass().getSimpleName());
     }
   }
+  // The destination is registered privately with the car's recovery service.
+  public static final class Recovery extends BroadcastReceiver {
+    static int operation(Context ctx, Intent intent) {
+      if(intent==null || !CarMediaLink.RECOVER.equals(intent.getAction()) ||
+          !ctx.getPackageName().equals(intent.getPackage()))return 0;
+      try {
+        String op=intent.getStringExtra("operation");
+        if("bootRecovery".equals(op) || "onStrExit".equals(op))return 1;
+        boolean display="onSourceSelectedWithDisplayId".equals(op);
+        if(!display && !"onSourceSelected".equals(op))return 0;
+        String data=intent.getStringExtra("operationData");
+        if(data==null || data.length()>2048)return 0;
+        org.json.JSONObject args=new org.json.JSONObject(data);
+        if(args.getInt("sourceType")!=6 || (display || args.has("displayId")) && args.getInt("displayId")!=0)return 0;
+        args.getInt("from");
+        return 2;
+      } catch(Exception badRequest){return 0;}
+    }
+    public void onReceive(Context ctx,Intent intent){
+      int op=operation(ctx,intent);
+      if(op==0 || live==null)return;
+      live.recover(op==2);
+    }
+  }
+  long pendingSelection;
+  ServiceConnection recoveryConnection;
+  void recover(boolean selected){
+    if(link!=null){link.recover(selected);return;}
+    pendingSelection=selected?SystemClock.elapsedRealtime()+10000:0;
+    if(recoveryConnection!=null)return;
+    ServiceConnection lease=new ServiceConnection(){
+      public void onServiceConnected(ComponentName c,IBinder binder){}
+      public void onServiceDisconnected(ComponentName c){}
+    };
+    try {
+      Intent start=new Intent("android.media.browse.MediaBrowserService")
+          .setClassName(ctx,"com.ryanheise.audioservice.AudioService");
+      if(!ctx.bindService(start,lease,Context.BIND_AUTO_CREATE))return;
+      recoveryConnection=lease;
+      main.postDelayed(()->{
+        try{ctx.unbindService(lease);}catch(RuntimeException ignored){}
+        if(recoveryConnection==lease)recoveryConnection=null;
+      },12500);
+    } catch(RuntimeException denied){EventLog.log("OEM","系统未允许恢复播放服务");}
+  }
   public static void release(Object service) {
     if (live != null && service == live.owner) live.detach();
   }
   void detach() {
-    owner = null;
+    cancelStart();owner = null;choices=null;++searchSerial;
+    if(nativeQueue!=null){nativeQueue.cancel();nativeQueue=null;}
+    sessionQueue=Collections.emptyList();
+    if(network!=null){network.close();network=null;}
     if (controller != null && callback != null) controller.unregisterCallback(callback);
     if (link != null) link.close();
     controller = null; controls = null; link = null; state = null; pending = null;
@@ -107,18 +302,34 @@ public final class OemBridge {
   void bind(Object service, MediaSessionCompat session) {
     if (controller != null) detach();
     owner = service;
+    nativeQueue="com.ryanheise.audioservice.AudioService".equals(service.getClass().getName())?new NativeQueue(this):null;
     controller = session.getController();
     controls = controller.getTransportControls();
     Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
     PendingIntent open = PendingIntent.getActivity(ctx, 0, launch, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     link = new CarMediaLink(ctx, controls, open, text -> { status = text; refresh(); });
+    network=new NetworkResume(this);
+    link.sourceLost=()->{if(owner==service){pauseRequested();if(nativeQueue!=null)nativeQueue.cancel();}};
     link.search = this::search;
+    link.commands = new CarCommands(this,link)::run;
     callback = new MediaControllerCompat.Callback() {
       public void onMetadataChanged(MediaMetadataCompat m) { if (owner == service) metadata(m); }
-      public void onPlaybackStateChanged(PlaybackStateCompat s) { if (owner == service) { state = s; publish(); } }
+      public void onPlaybackStateChanged(PlaybackStateCompat s) {
+        if(owner!=service)return;
+        PlaybackStateCompat old=state;long predicted=position();
+        state=s;
+        if(!pauseAvailable())++pauseGeneration;
+        network.state(s);
+        // Normal progress is already extrapolated by the deck and the vehicle timer.
+        // Rebuilding the entire view for every clock tick can starve the input connection.
+        if(old!=null && s!=null && old.getState()==s.getState() && old.getActions()==s.getActions()
+            && old.getActiveQueueItemId()==s.getActiveQueueItemId() && old.getPlaybackSpeed()==s.getPlaybackSpeed()
+            && Math.abs(position()-predicted)<700 && (pending==null || !dispatched))return;
+        publish();
+      }
       public void onQueueChanged(List<QueueItem> items) { if (owner == service) updateQueue(items); }
-      public void onRepeatModeChanged(int mode) { if (owner == service) { repeat = mode; refresh(); } }
-      public void onShuffleModeChanged(int mode) { if (owner == service) { shuffle = mode; refresh(); } }
+      public void onRepeatModeChanged(int mode) { if (owner == service) { repeat = mode; publish(); } }
+      public void onShuffleModeChanged(int mode) { if (owner == service) { shuffle = mode; publish(); } }
       public void onSessionDestroyed() { release(service); }
     };
     controller.registerCallback(callback, main);
@@ -126,12 +337,36 @@ public final class OemBridge {
     repeat = controller.getRepeatMode(); shuffle = controller.getShuffleMode();
     updateQueue(controller.getQueue());
     metadata(controller.getMetadata());
+    link.setPlayable(can(ACTION_PLAY));
+    if(pendingSelection>SystemClock.elapsedRealtime())link.recover(true);
+    pendingSelection=0;
     link.start();
     EventLog.log("MEDIA", "已连接飞牛播放器");
   }
   void updateQueue(List<QueueItem> items) {
-    queue = items == null ? Collections.emptyList() : new ArrayList<>(items);
+    if(nativeQueue!=null && items!=null && items.size()==1 && sessionQueue.size()==1){
+      QueueItem old=sessionQueue.get(0),next=items.get(0);
+      if(old!=null && next!=null && old.getQueueId()==next.getQueueId() &&
+          Objects.equals(old.getDescription().getMediaId(),next.getDescription().getMediaId()) &&
+          Objects.equals(old.getDescription().getTitle(),next.getDescription().getTitle()) &&
+          Objects.equals(old.getDescription().getSubtitle(),next.getDescription().getSubtitle()) &&
+          Objects.equals(old.getDescription().getDescription(),next.getDescription().getDescription()))return;
+    }
+    sessionQueue=items==null?Collections.emptyList():new ArrayList<>(items);
+    if(nativeQueue!=null && nativeQueue.usingRows() && sessionQueue.size()<=1)return;
+    showQueue(sessionQueue);
+  }
+  void showQueue(List<QueueItem> items){
+    if(queue==items)return;
+    queue=items;
+    if(link!=null)link.setQueue(queue);
     refresh();
+  }
+  int ratingStyle(){return controller==null?0:controller.getRatingType();}
+  Boolean favorite(){
+    MediaMetadataCompat m=controller==null?null:controller.getMetadata();
+    android.support.v4.media.RatingCompat r=m==null?null:m.getRating(METADATA_KEY_USER_RATING);
+    return r==null || !r.isRated()?null:r.hasHeart();
   }
   boolean playing() { return state != null && state.getState() == STATE_PLAYING; }
   boolean can(long action) { return state != null && (state.getActions() & action) != 0; }
@@ -142,12 +377,30 @@ public final class OemBridge {
     return Math.max(0, length > 0 ? Math.min(t, length) : t);
   }
   void refresh() { if (screen != null) screen.render(); }
+  String translated="";
+  List<LrcParser.Line> translations=Collections.emptyList();
+  String translationAt(long stamp){
+    int lo=0,hi=translations.size();
+    while(lo<hi){int mid=(lo+hi)>>>1;if(translations.get(mid).timeMs<stamp-150)lo=mid+1;else hi=mid;}
+    return lo<translations.size() && translations.get(lo).timeMs<=stamp+150?translations.get(lo).text:"";
+  }
+  boolean heartSupported,liked;
+  CarMediaLink.Info vehicleInfo(){
+    return new CarMediaLink.Info(id,title,artist,album,length,position(),playing(),cover,vehicleLyrics())
+        .session(activeId(),state==null?0:state.getActions(),
+            modeIndex()==2?2:modeIndex()==1?1:0,nativeQueue!=null?nativeQueue.mode>=0:can(ACTION_SET_REPEAT_MODE)||can(ACTION_SET_SHUFFLE_MODE),
+            heartSupported && can(ACTION_SET_RATING),liked,translated);
+  }
   void publish() {
+    overlay.run();
     if (link != null) {
-      link.update(new CarMediaLink.Info(id, title, artist, album, length, position(), playing(), cover, raw));
-      if (pending != null && playing() && pending.accepts(title, artist, album)) {
-        link.finishSearch(pending.ticket, "正在播放" + title);
+      link.setPlayable(can(ACTION_PLAY));
+      link.update(vehicleInfo());
+      if (pending != null && pending(pending) && dispatched && playing() && matchesPlayback(pending)) {
+        link.respond(pending.ticket, "正在播放" + title,selectedId,null,"");
         pending = null;
+        // The metadata-triggered scan can fire while a voice request still owns the UI.
+        if(nativeQueue!=null)nativeQueue.request();
       }
     }
     refresh();
@@ -172,8 +425,9 @@ public final class OemBridge {
     String next = field(m, METADATA_KEY_MEDIA_ID);
     if (next.isEmpty() || next.contains("://") || next.length() > 180) next = title.isEmpty() ? "" : UUID.nameUUIDFromBytes((title + "\n" + artist + "\n" + album).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
     boolean changed=!id.equals(next) || !title.equals(oldTitle) || m==null;
-    if (changed) { setLyrics(""); resetLive(); clearCover(); ++revision; }
+    if (changed) { ++pauseGeneration;receivedLines.clear();setLyrics(""); resetLive(); clearCover(); ++revision; }
     id = next;
+    if(changed && nativeQueue!=null)nativeQueue.changed();
     updateLine(realArtist.isEmpty()?"":sub);
     String key=field(m,"artworkCacheKey");
     if(key.isEmpty())key=field(m,METADATA_KEY_DISPLAY_ICON_URI);
@@ -192,8 +446,28 @@ public final class OemBridge {
         if (value instanceof String && !((String)value).isEmpty() && (value.equals(raw) || setLyrics((String)value))) break;
       }
     }
-    if(!changed && oldArt==art && oldLength==length && oldArtist.equals(artist) && oldAlbum.equals(album) && oldLines==lines){
-      if(screen!=null && !oldLine.equals(liveLine))screen.updateCaption();
+    boolean oldHeart=heartSupported,oldLiked=liked;
+    String oldTranslation=translated;
+    if(changed)translated="";
+    if(m!=null)for(String keyName:m.keySet()){
+      if(!keyName.matches("(?i)(.*[._])?(translatedlyrics|translatedlrc|tlyric|translationlrc)"))continue;
+      String value=field(m,keyName);
+      if(value.equals(translated))break;
+      if(value.length()<=65536 && value.chars().filter(c->c=='[').limit(4097).count()<=4096){
+        List<LrcParser.Line> parsed=LrcParser.parse(value);
+        if(!parsed.isEmpty()){translated=value;translations=parsed;break;}
+      }
+    }
+    if(translated.isEmpty())translations=Collections.emptyList();
+    if(screen!=null && !translated.equals(oldTranslation))screen.lastRows=null;
+    heartSupported=m!=null && ratingStyle()==android.support.v4.media.RatingCompat.RATING_HEART;
+    liked=heartSupported && Boolean.TRUE.equals(favorite());
+    if(!changed && oldHeart==heartSupported && oldLiked==liked && oldTranslation.equals(translated) && oldArt==art && oldLength==length && oldArtist.equals(artist) && oldAlbum.equals(album) && oldLines==lines){
+      if(!oldLine.equals(liveLine)){
+        if(screen!=null)screen.updateCaption();
+        if(link!=null && raw.isEmpty())link.update(vehicleInfo());
+        overlay.run();
+      }
       return;
     }
     publish();
@@ -238,33 +512,173 @@ public final class OemBridge {
     } catch (Exception | LinkageError e) { EventLog.log("ART", "未能分享封面"); }
   }
   void toast(String msg) { Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show(); }
+  public static final class VoiceEntry extends Activity {
+    protected void onCreate(Bundle state){
+      super.onCreate(state);
+      try{
+        Intent call=getIntent();String action=call.getAction();
+        if(live==null || !("android.media.action.MEDIA_PLAY_FROM_SEARCH".equals(action) || "android.intent.action.MEDIA_SEARCH".equals(action)))return;
+        Bundle clean=new Bundle();String words="";
+        for(String key:new String[]{"query","android.intent.extra.title","android.intent.extra.artist","android.intent.extra.album"}){
+          String s=call.getStringExtra(key);if(s==null || s.trim().isEmpty() || s.length()>160)continue;
+          clean.putString(key,s.trim());if(words.isEmpty())words=s.trim();
+        }
+        if(words.isEmpty())return;
+        clean.putBoolean("browseOnly","android.intent.action.MEDIA_SEARCH".equals(action));
+        if(live.screen==null || !live.overlay.foreground){
+          Intent launch=getPackageManager().getLaunchIntentForPackage(getPackageName());
+          if(launch==null)return;
+          startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        }
+        live.cancelVoice();live.cancelStart();
+        EventLog.log("搜索",clean.getBoolean("browseOnly")?"收到系统浏览请求":"收到系统点歌请求");
+        live.waitSearch(words,clean,SystemClock.uptimeMillis()+CarMediaLink.SEARCH_TIMEOUT,++live.searchSerial);
+      }catch(RuntimeException unavailable){EventLog.log("VR","搜索入口暂不可用");}finally{finish();}
+    }
+  }
+  int searchSerial;
+  void waitSearch(String words,Bundle args,long until,int serial){
+    if(serial!=searchSerial)return;
+    if(SystemClock.uptimeMillis()>=until){
+      EventLog.log("搜索","等待曲库就绪超时");toast("请在飞牛曲库就绪后重新点歌");return;
+    }
+    Cockpit c=screen==null?null:screen.cockpit;
+    if(c!=null && controls!=null && c.readyForVoice()){
+      EventLog.log("搜索","曲库已就绪，处理系统请求");search(words,args);return;
+    }
+    main.postDelayed(()->waitSearch(words,args,until,serial),200);
+  }
   void select(QueueItem row) {
-    if (controls == null) return;
-    if (can(ACTION_SKIP_TO_QUEUE_ITEM)) {
+    if (controls == null || !queue.contains(row)) return;
+    if(nativeQueue!=null && nativeQueue.usingRows()){
+      nativeQueue.start(NativeQueue.READ,row,(ok,msg)->{if(!ok)toast(msg);});return;
+    }
+    if(!can(ACTION_SKIP_TO_QUEUE_ITEM) && (!can(ACTION_PLAY_FROM_MEDIA_ID) || row.getDescription().getMediaId()==null)){
+      toast("请在飞牛曲库中选择歌曲");return;
+    }
+    beforePlay(()->dispatchSelection(row));
+  }
+  // Call only after the current source grant, with an item from the live session queue.
+  boolean dispatchSelection(QueueItem row){
+    if(controls==null || !queue.contains(row) || (nativeQueue!=null && nativeQueue.usingRows()))return false;
+    if(can(ACTION_SKIP_TO_QUEUE_ITEM)){
       controls.skipToQueueItem(row.getQueueId());
-      if (!playing()) controls.play();
-    } else if (can(ACTION_PLAY_FROM_MEDIA_ID) && row.getDescription().getMediaId() != null) {
-      controls.playFromMediaId(row.getDescription().getMediaId(), null);
-    } else toast("请在飞牛曲库中选择歌曲");
+      if(!playing())controls.play();
+    }else if(can(ACTION_PLAY_FROM_MEDIA_ID) && row.getDescription().getMediaId()!=null){
+      controls.playFromMediaId(row.getDescription().getMediaId(),null);
+    }else return false;
+    return true;
   }
   void search(String words, Bundle fields) {
     if (words == null || words.trim().isEmpty() || words.length() > 160) return;
     if (controls == null) { toast("请先在飞牛音乐中选一首歌"); return; }
     String cmd = words.replaceFirst("^(帮我|请)", "").trim();
-    pending = null;
-    if (cmd.matches("暂停(播放)?")) { controls.pause(); return; }
-    if (cmd.matches("继续(播放)?|播放")) { controls.play(); return; }
-    if (cmd.matches("下一首(歌)?")) { controls.skipToNext(); return; }
-    if (cmd.matches("上一首(歌)?")) { controls.skipToPrevious(); return; }
+    ++searchSerial;
+    pending = null;dispatched=false;collectionStart=null;playlistFirst="";
+    boolean browse=fields!=null && fields.getBoolean("browseOnly");
+    long ticket=fields==null?0:fields.getLong(CarMediaLink.REQUEST);
+    selectedId=fields==null?"":fields.getString("fn.chosen","");
+    MusicSurface.Entry choice=null;
+    if(!selectedId.isEmpty()){
+      if(ticket==0 || link==null || !link.awaiting(ticket))return;
+      if(choices!=null && screen!=null)choice=choices.resolve(screen.cockpit,fields.getString("fn.searchId",""),selectedId);
+      if(choice==null){link.finishSearch(ticket,"选歌结果已失效，请重新搜索");return;}
+      VoiceChoices.Row song=choices.items.get(selectedId);
+      fields.putString("android.intent.extra.title",song.title);
+      fields.putString("android.intent.extra.artist",song.artist);
+      fields.putString("android.intent.extra.album",song.album);
+      words=song.title;
+    }
+    choices=null;
+    if(ticket==0 && !browse){
+      if (cmd.matches("暂停(播放)?")) { pausePlayback();return; }
+      if (cmd.matches("继续(播放)?|播放")) { beforePlay(()->{if(controls!=null)controls.play();});return; }
+      if (cmd.matches("下一首(歌)?")) { skip(true);return; }
+      if (cmd.matches("上一首(歌)?")) { skip(false);return; }
+    }
     RequestMatch req = new RequestMatch(words, fields);
-    QueueItem hit = req.best(queue);
     pending = req;
     main.postDelayed(() -> {
-      if (pending != req) return;
-      pending = null;
-      if (req.ticket == 0) toast("暂未确认播放，请在飞牛曲库中搜索");
-    }, 15000);
-    if (hit != null && (can(ACTION_SKIP_TO_QUEUE_ITEM) || can(ACTION_PLAY_FROM_MEDIA_ID))) select(hit);
-    else controls.playFromSearch(words, fields);
+      if (pending == req) endRequest(req,"暂未确认播放，请在飞牛曲库中搜索");
+    }, CarMediaLink.SEARCH_TIMEOUT);
+    if(choice!=null){
+      screen.cockpit.voiceTap(choice,req);
+      return;
+    }
+    if(!req.playlist.isEmpty()){
+      browseVoice(req,"",browse);
+      return;
+    }
+    String group=fields==null?"":fields.getString("fn.group","");
+    // The host advertises search and queue jumps but can ignore them. Calling play()
+    // after such a jump would resume the old track before the requested one is found.
+    if(!browse && !req.listOnly && !req.albumSearch() && group.isEmpty() &&
+        !req.keyword().trim().isEmpty() && (!overlay.foreground || screen==null || !screen.host.hasWindowFocus())){
+      restoreForSong(req);
+      return;
+    }
+    QueueItem hit = req.listOnly || browse || req.albumSearch() ? null : req.best(queue);
+    collectionStart=group.isEmpty()?null:id;
+    if (group.isEmpty() && hit != null && (can(ACTION_SKIP_TO_QUEUE_ITEM) || can(ACTION_PLAY_FROM_MEDIA_ID))) {
+      if(nativeQueue!=null && nativeQueue.usingRows()){
+        nativeQueue.start(NativeQueue.READ,hit,(ok,msg)->{
+          if(!pending(req))return;
+          if(!ok){endRequest(req,msg);return;}
+          dispatched(req);publish();
+        });
+        return;
+      }
+      beforePlay(()->{
+        if(!pending(req))return;
+        if(controls==null || !queue.contains(hit)){endRequest(req,"队列已更新，请重新点歌");return;}
+        if(!dispatchSelection(hit)){browseVoice(req,group,false);return;}
+        dispatched(req);
+        main.postDelayed(()->{if(pending(req) && (state==null || state.getState()!=STATE_BUFFERING))browseVoice(req,group,false);},4500);
+      });
+      return;
+    }
+    browseVoice(req,group,browse);
+  }
+  private static final String OPEN_FAILED="未能打开飞牛音乐，请在前台重新点歌";
+  private void restoreForSong(RequestMatch req){
+    if(!pending(req))return;
+    cancelStart();
+    int serial=searchSerial;
+    long until=SystemClock.elapsedRealtime()+6000;
+    if(!overlay.foreground || screen==null){
+      try{
+        Intent launch=ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+        if(launch==null){endRequest(req,OPEN_FAILED);return;}
+        ctx.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+      }catch(RuntimeException denied){
+        EventLog.log("搜索","无法打开曲库 "+denied.getClass().getSimpleName());
+        endRequest(req,OPEN_FAILED);return;
+      }
+    }
+    // Android can silently block a background launch. Never retry it or use a stale Deck.
+    main.post(new Runnable(){
+      public void run(){
+        if(!pending(req))return;
+        if(serial!=searchSerial || controls==null){endRequest(req,"已取消点歌");return;}
+        if(SystemClock.elapsedRealtime()>=until){endRequest(req,OPEN_FAILED);return;}
+        Cockpit c=screen==null?null:screen.cockpit;
+        if(c!=null && c.readyForVoice() && !queueBusy()){
+          EventLog.log("搜索","曲库已回到前台，处理点歌请求");
+          c.voice(req,"",false);return;
+        }
+        main.postDelayed(this,150);
+      }
+    });
+  }
+  boolean pending(RequestMatch req){return pending==req && (req.ticket==0 || (link!=null && link.awaiting(req.ticket)));}
+  void endRequest(RequestMatch req,String message){
+    if(pending!=req)return;
+    pending=null;
+    if(req.ticket!=0 && link!=null)link.finishSearch(req.ticket,message);else toast(message);
+  }
+  void browseVoice(RequestMatch req,String group,boolean browse){
+    if(screen!=null && screen.cockpit!=null && screen.cockpit.active && screen.host.hasWindowFocus())
+      screen.cockpit.voice(req,group,browse);
+    else endRequest(req,"请先打开飞牛音乐曲库再点歌");
   }
 }

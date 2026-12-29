@@ -10,9 +10,25 @@ import java.util.*;
 public final class RequestMatch {
   final VoiceQuery request;
   public final long ticket;
+  public final boolean listOnly;
+  public final String playlist;
   public RequestMatch(String words, Bundle extras) {
+    playlist = extras==null ? "" : extras.getString("fn.playlist", "");
+    listOnly = extras!=null && extras.getBoolean("fn.list");
     request = new VoiceQuery(words, extras);
     ticket = request.ticket;
+  }
+  public String keyword() {return albumSearch()?request.album:request.keyword();}
+  public boolean albumSearch(){return !request.album.isEmpty() && request.title.isEmpty();}
+  // Some Flutter search rows omit the album. Only offer these for explicit selection,
+  // after the host editor has been checked against the requested album title.
+  public boolean candidateOnly(String artist,String album){
+    if(!albumSearch() || !album.isEmpty() || ticket==0)return false;
+    if(request.artist.isEmpty())return true;
+    String by=VoiceQuery.norm(request.artist);
+    for(String name:artist.split("(?:\\s+[/&]\\s+|、|,|，|;|；|(?i:\\s+(?:feat\\.?|ft\\.?)\\s+))"))
+      if(!by.isEmpty() && VoiceQuery.norm(name).equals(by))return true;
+    return false;
   }
   public boolean accepts(String title, String artist, String album) {
     Track song = new Track();

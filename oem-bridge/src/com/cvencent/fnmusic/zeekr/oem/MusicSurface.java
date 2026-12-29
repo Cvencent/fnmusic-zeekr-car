@@ -14,6 +14,7 @@ final class MusicSurface {
     final String label;
     final Rect rect;
     final boolean edit;
+    boolean selected;
     Entry(int id,int actions,String label,Rect rect,boolean edit){
       this.id=id; this.actions=actions; this.label=label; this.rect=rect; this.edit=edit;
     }
@@ -23,7 +24,8 @@ final class MusicSurface {
   }
   static final class Page {
     final ArrayList<Entry> items=new ArrayList<>();
-    Entry editor, scroll, horizontal;
+    Entry editor, scroll, horizontal, songList;
+    float listOffset, listEnd;
     int editors, width, height;
     Entry named(String text){for(Entry e:items) if(text.equals(e.label))return e;return null;}
     boolean has(String text){return named(text)!=null;}
@@ -35,6 +37,20 @@ final class MusicSurface {
     Entry action(String text){
       Entry label=named(text); if(label==null||label.tap())return label;
       for(Entry e:items) if(e.tap() && e.label.isEmpty() && e.rect.contains(label.rect.centerX(),label.rect.centerY()) && e.rect.width()<=label.rect.width()*2+8 && e.rect.height()<=label.rect.height()*2+8)return e;
+      return null;
+    }
+    // Only the collection header pairs its play action with shuffle. When it scrolls
+    // away the remaining play button belongs to the paused mini player.
+    Entry collectionAction(String name){
+      Entry shuffle=action("随机");
+      if(shuffle==null)return null;
+      if("随机".equals(name))return shuffle;
+      if(!"播放".equals(name))return null;
+      for(Entry e:items){
+        if(!"播放".equals(e.label) || !e.tap())continue;
+        if(Math.abs(e.rect.centerY()-shuffle.rect.centerY()) <= Math.max(e.rect.height(),shuffle.rect.height())/2)
+          return e;
+      }
       return null;
     }
     Entry back(){
@@ -52,7 +68,7 @@ final class MusicSurface {
     }
     String key(){
       StringBuilder s=new StringBuilder();
-      for(Entry e:items)if(!e.label.isEmpty() || e.edit)s.append(e.id).append(':').append(e.label).append('|');
+      for(Entry e:items)if(!e.label.isEmpty() || e.edit)s.append(e.id).append(e.selected?'*':':').append(e.label).append('|');
       return s.toString();
     }
   }
@@ -96,24 +112,63 @@ final class MusicSurface {
       String label=edit?"":Objects.toString(read(node,"label"),"").trim();
       int actions=(Integer)read(node,"actions");
       Entry e=new Entry((Integer)row.getKey(),actions,label,new Rect(r),edit);
+      e.selected=(flags & 4L)!=0; // Flutter SemanticsFlag.isSelected
       if(edit){p.editors++;p.editor=e;}
-      if((actions&48)!=0 && (p.scroll==null||r.height()>p.scroll.rect.height()))p.scroll=e;
+      if((actions&48)!=0){
+        if(p.scroll==null||r.height()>p.scroll.rect.height())p.scroll=e;
+        // The modal sheet and its song list both scroll. Only the inner list has finite offsets.
+        if((Integer)read(node,"scrollChildren")>0 && (p.songList==null || r.height()>p.songList.rect.height())){
+          float offset=(Float)read(node,"scrollPosition"), end=(Float)read(node,"scrollExtentMax");
+          if(Float.isFinite(offset) && Float.isFinite(end)){p.songList=e;p.listOffset=offset;p.listEnd=end;}
+        }
+      }
       if((actions&12)!=0 && r.height()>p.height*.20 && (p.horizontal==null||r.top<p.horizontal.rect.top))p.horizontal=e;
       if(edit||!label.isEmpty()||e.tap())p.items.add(e);
     }
     p.items.sort((a,b)->a.rect.top==b.rect.top?Integer.compare(a.rect.left,b.rect.left):Integer.compare(a.rect.top,b.rect.top));
     return p;
   }
-  boolean search(String q){
+  boolean hasQuery(Page page,String term){
+    if(!page.search() || page.editor==null || provider==null)return false;
+    try{
+      Object editor=((Map<?,?>)read(provider,"flutterSemanticsTree")).get(page.editor.id);
+      return editor!=null && term.equals(read(editor,"value"));
+    }catch(ReflectiveOperationException|RuntimeException unavailable){return false;}
+  }
+  private int generation;
+  boolean search(String q,java.util.function.BooleanSupplier valid,java.util.function.Consumer<Boolean> ready){
+    int request=++generation;
     try{
       Page p=snapshot();if(!p.search() || p.editor==null)return false;
-      android.os.Bundle args=new android.os.Bundle();
-      args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,q);
-      if(!provider.performAction(p.editor.id,AccessibilityNodeInfo.ACTION_SET_TEXT,args))return false;
-      Object plugin=read(view,"textInputPlugin");
-      android.view.inputmethod.InputConnection input=(android.view.inputmethod.InputConnection)plugin.getClass().getMethod("getLastInputConnection").invoke(plugin);
-      if(input==null)input=view.onCreateInputConnection(new android.view.inputmethod.EditorInfo());
-      return input!=null && input.performEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+      int editor=p.editor.id;
+      provider.performAction(editor,AccessibilityNodeInfo.ACTION_CLICK,null);
+      // Flutter updates its text client and semantics on later frames. A cached
+      // connection may belong to the previous search, even with a new label.
+      view.postDelayed(new Runnable(){
+        int attempts;
+        public void run(){
+          if(request!=generation || !valid.getAsBoolean() || !view.isAttachedToWindow())return;
+          try{
+            Page page=snapshot();
+            if(!page.search() || page.editor.id!=editor){ready.accept(false);return;}
+            Object node=((Map<?,?>)read(provider,"flutterSemanticsTree")).get(editor);
+            if(node!=null && q.equals(read(node,"value"))){
+              android.view.inputmethod.InputConnection input=view.onCreateInputConnection(new android.view.inputmethod.EditorInfo());
+              if(input!=null){
+                android.view.inputmethod.ExtractedText text=input.getExtractedText(new android.view.inputmethod.ExtractedTextRequest(),0);
+                if(text!=null && text.text!=null && q.contentEquals(text.text) && input.performEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH)){ready.accept(true);return;}
+              }
+            }else if(attempts%5==0){
+              android.os.Bundle args=new android.os.Bundle();
+              args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,q);
+              provider.performAction(editor,AccessibilityNodeInfo.ACTION_SET_TEXT,args);
+            }
+            if(++attempts<24){view.postDelayed(this,90);return;}
+          }catch(ReflectiveOperationException|RuntimeException ex){EventLog.log("搜索","飞牛搜索框未就绪");}
+          ready.accept(false);
+        }
+      },80);
+      return true;
     }catch(ReflectiveOperationException|RuntimeException ex){return false;}
   }
   boolean doAction(Entry entry,int action){
@@ -123,7 +178,7 @@ final class MusicSurface {
       if(fresh.editors>1)return false;
       if(action==AccessibilityNodeInfo.ACTION_CLICK){
         for(Entry e:fresh.items)if(e.id==entry.id && e.tap() && e.label.equals(entry.label) && !e.edit && (entry.label.length()>0 || e.rect.equals(entry.rect)))return provider.performAction(e.id,action,null);
-      }else if((fresh.scroll!=null && fresh.scroll.id==entry.id)||(fresh.horizontal!=null && fresh.horizontal.id==entry.id))return provider.performAction(entry.id,action,null);
+      }else if((fresh.scroll!=null && fresh.scroll.id==entry.id)||(fresh.horizontal!=null && fresh.horizontal.id==entry.id)||(fresh.songList!=null && fresh.songList.id==entry.id))return provider.performAction(entry.id,action,null);
     }catch(ReflectiveOperationException|RuntimeException ignored){}
     return false;
   }
