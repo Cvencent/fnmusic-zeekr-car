@@ -167,6 +167,75 @@ public final class OemBridge {
     }
   }
   private int playSerial;
+  int playGeneration(){return playSerial;}
+  private boolean standard;
+  private String playNote="";
+  private long noteUntil;
+  boolean standardMode(){return standard;}
+  String playbackReport(){
+    String source=standard?"标准安卓播放 · 已断开车机联动":link==null?"等待车机连接":link.ownership();
+    String transport=controls==null?"未连接播放器":state==null?"等待播放器状态":playing()?"正在播放":
+        state.getState()==STATE_ERROR?"播放器错误 "+state.getErrorCode():state.getState()==STATE_BUFFERING?"缓冲中":title.isEmpty()?"还未选择曲目":"已暂停";
+    return source+"\n"+status+"\n"+transport+"    队列 "+queue.size()+" 首    "+lyricsStatus()+(playNote.isEmpty()?"":"\n"+playNote);
+  }
+  String playHint(){return SystemClock.elapsedRealtime()<noteUntil?playNote:"";}
+  private void feedback(String message){
+    playNote=message;noteUntil=SystemClock.elapsedRealtime()+6500;
+    EventLog.log("播放",message);
+    if(overlay.foreground){toast(message);refresh();main.postDelayed(this::refresh,6600);}
+  }
+  void toggleCarMode(){
+    standard=!standard;
+    resetLink();
+    feedback(standard?"标准安卓播放已开启，系统小窗联动已暂停":"已恢复车机联动");
+  }
+  private void resetLink(){
+    cancelVoice();cancelStart();
+    if(link!=null)link.close();
+    link=null;
+    if(standard){status="使用飞牛原播放器";return;}
+    if(controls==null){status="等待飞牛播放服务";return;}
+    createLink(owner);link.setQueue(queue);link.setPlayable(can(ACTION_PLAY));link.update(vehicleInfo());link.start();
+  }
+  void switchSource(){
+    if(controls==null){feedback("播放服务尚未就绪，请先打开飞牛曲库");return;}
+    if(standard || link==null || link.unavailable()){standard=false;resetLink();}
+    CarMediaLink active=link;
+    beforePlay(()->{
+      if(active.registered())feedback("切源请求已提交，可在车机连接状态查看结果");
+      else feedback("未连接车机媒体中心，仍可在飞牛点歌");
+    },error->{if(!error.equals("播放请求已取消"))feedback("切源未确认，请查看车机连接状态");});
+  }
+  void playPressed(){
+    if(pauseAvailable()){pausePlayback();return;}
+    cancelVoice();
+    beforeTouchPlay(this::playCurrentOrRecent);
+  }
+  boolean playCurrentOrRecent(){
+    if(playing())return true;
+    if(!title.isEmpty() && controls!=null){controls.play();return true;}
+    if(screen!=null && screen.cockpit!=null && screen.cockpit.playFirstVisible())return true;
+    feedback("没有可继续的曲目，请在飞牛首页点选一首歌");return false;
+  }
+  void beforeTouchPlay(Runnable action){
+    EventLog.log("播放",standard?"手动点播 · 标准安卓":"手动点播 · 等待音源");
+    beforePlay(()->{
+      int serial=playSerial;
+      playNote="";noteUntil=0;
+      action.run();
+      if(!playNote.isEmpty())return;
+      EventLog.log("播放","已向飞牛提交播放操作");
+      main.postDelayed(()->{
+        if(serial!=playSerial || playing() || !overlay.foreground)return;
+        if(controls==null)feedback("飞牛播放服务未连接，请打开原版页面检查");
+        else if(state!=null && state.getState()==STATE_BUFFERING)feedback("歌曲正在缓冲，请检查车机网络");
+        else feedback("飞牛尚未开始播放，请检查原版页面和曲库连接");
+      },20000);
+    },error->{
+      if(error.equals("播放请求已取消"))return;
+      feedback("车机未确认切源，可在更多 → 车机连接状态切换到标准安卓播放");
+    });
+  }
   void beforePlay(Runnable action){
     RequestMatch request=pending;
     beforePlay(action,error->{
@@ -267,6 +336,7 @@ public final class OemBridge {
   long pendingSelection;
   ServiceConnection recoveryConnection;
   void recover(boolean selected){
+    if(standard)return;
     if(link!=null){link.recover(selected);return;}
     pendingSelection=selected?SystemClock.elapsedRealtime()+10000:0;
     if(recoveryConnection!=null)return;
@@ -305,19 +375,19 @@ public final class OemBridge {
     nativeQueue="com.ryanheise.audioservice.AudioService".equals(service.getClass().getName())?new NativeQueue(this):null;
     controller = session.getController();
     controls = controller.getTransportControls();
-    Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
-    PendingIntent open = PendingIntent.getActivity(ctx, 0, launch, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-    link = new CarMediaLink(ctx, controls, open, text -> { status = text; refresh(); });
+    if(!standard)createLink(service);else status="使用飞牛原播放器";
     network=new NetworkResume(this);
-    link.sourceLost=()->{if(owner==service){pauseRequested();if(nativeQueue!=null)nativeQueue.cancel();}};
-    link.search = this::search;
-    link.commands = new CarCommands(this,link)::run;
     callback = new MediaControllerCompat.Callback() {
       public void onMetadataChanged(MediaMetadataCompat m) { if (owner == service) metadata(m); }
       public void onPlaybackStateChanged(PlaybackStateCompat s) {
         if(owner!=service)return;
         PlaybackStateCompat old=state;long predicted=position();
         state=s;
+        if(playing() && (old==null || old.getState()!=STATE_PLAYING)){
+          noteUntil=0;playNote="";EventLog.log("播放","官方播放器已开始播放");
+        }
+        if(s!=null && s.getState()==STATE_ERROR && (old==null || old.getState()!=STATE_ERROR))
+          EventLog.log("播放","官方播放器错误码 "+s.getErrorCode());
         if(!pauseAvailable())++pauseGeneration;
         network.state(s);
         // Normal progress is already extrapolated by the deck and the vehicle timer.
@@ -337,11 +407,21 @@ public final class OemBridge {
     repeat = controller.getRepeatMode(); shuffle = controller.getShuffleMode();
     updateQueue(controller.getQueue());
     metadata(controller.getMetadata());
-    link.setPlayable(can(ACTION_PLAY));
-    if(pendingSelection>SystemClock.elapsedRealtime())link.recover(true);
+    if(link!=null){
+      link.setPlayable(can(ACTION_PLAY));
+      if(pendingSelection>SystemClock.elapsedRealtime())link.recover(true);
+      link.start();
+    }
     pendingSelection=0;
-    link.start();
     EventLog.log("MEDIA", "已连接飞牛播放器");
+  }
+  private void createLink(Object service){
+    Intent launch=ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+    PendingIntent open=PendingIntent.getActivity(ctx,0,launch,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+    link=new CarMediaLink(ctx,controls,open,text->{status=text;refresh();});
+    link.sourceLost=()->{if(owner==service){pauseRequested();if(nativeQueue!=null)nativeQueue.cancel();}};
+    link.search=this::search;
+    link.commands=new CarCommands(this,link)::run;
   }
   void updateQueue(List<QueueItem> items) {
     if(nativeQueue!=null && items!=null && items.size()==1 && sessionQueue.size()==1){
@@ -592,7 +672,7 @@ public final class OemBridge {
     choices=null;
     if(ticket==0 && !browse){
       if (cmd.matches("暂停(播放)?")) { pausePlayback();return; }
-      if (cmd.matches("继续(播放)?|播放")) { beforePlay(()->{if(controls!=null)controls.play();});return; }
+      if (cmd.matches("继续(播放)?|播放")) { beforePlay(this::playCurrentOrRecent);return; }
       if (cmd.matches("下一首(歌)?")) { skip(true);return; }
       if (cmd.matches("上一首(歌)?")) { skip(false);return; }
     }

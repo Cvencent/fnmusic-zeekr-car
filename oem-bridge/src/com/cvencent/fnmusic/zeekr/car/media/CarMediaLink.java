@@ -79,16 +79,13 @@ public final class CarMediaLink implements AutoCloseable {
       if(sent || !valid() || active==null || !active.current() || !active.ready)return;
       sent=true;
       worker.post(()->{
-        if(valid() && active.current() && active.ready){
-          selectionDeadline=0;active.lost=false;
-          active.publish(true);
-          if(!active.claimed)active.lost=true;
-        }
-        // Measure the 3 s grant deadline on the worker that received it. A slow UI
-        // frame can delay the callback after a timely grant. finish() still rejects
-        // cancellations, superseded requests and a timeout that ran first.
-        boolean acknowledged=valid() && active.current() && active.ready && active.claimed && !active.lost;
-        main.post(()->finish(acknowledged && !closed && active.current() && active.ready && active.claimed && !active.lost));
+        if(!valid() || !active.current() || !active.ready)return;
+        selectionDeadline=0;
+        boolean acknowledged=active.claim(false) && valid();
+        // Card, queue and clock IPC are optional. A slow card must not hold the
+        // user's transport command behind the source deadline.
+        main.post(()->finish(acknowledged && active.current() && active.ready && active.claimed && !active.lost));
+        if(acknowledged)active.publish(false);
       });
     }
   }
@@ -105,6 +102,13 @@ public final class CarMediaLink implements AutoCloseable {
     // the binding has not authorised this player to take over the source.
     if(active==null && !bound){result.accept(centerUid<0);return;}
     if(active!=null && !active.current()){result.accept(false);return;}
+    // Selection and Play often arrive together. Do not queue the second one
+    // behind a slow card if the matching source has just been accepted.
+    if(active!=null && active.ready && active.claimed && !active.lost &&
+        SystemClock.elapsedRealtime()-active.lastRequest<=600){
+      active.claimGeneration=cancelGeneration;
+      result.accept(true);return;
+    }
     Start request=new Start(result);pendingStart=request;
     main.postDelayed(request,3000);
     request.dispatch(active);
@@ -159,6 +163,10 @@ public final class CarMediaLink implements AutoCloseable {
   private volatile Link link;
   private volatile Info latest = new Info("", "", "", "", 0, 0, false, null, "");
   private final String identity;
+  private volatile String ownership="尚未申请飞牛音源";
+  public String ownership(){return ownership;}
+  public boolean registered(){Link active=link;return active!=null && active.current() && active.ready;}
+  public boolean unavailable(){Link active=link;return active==null || active.ended;}
 
   public static final class Info {
     final String id, title, artist, album, lrc;
@@ -211,8 +219,8 @@ public final class CarMediaLink implements AutoCloseable {
     this.controls = controls;
     this.open = open;
     this.report = report;
-    int user = android.os.Process.myUid() / 100000;
-    identity = ctx.getPackageName() + (user == 0 ? "" : ":" + user);
+    // The manifest, card and registration must all name the installed package.
+    identity = ctx.getPackageName();
     thread.start();
     worker = new Handler(thread.getLooper());
     worker.post(this::loadIcon);
@@ -348,6 +356,10 @@ public final class CarMediaLink implements AutoCloseable {
           main.post(()->{if(active.current() && active.lost && latest.playing)controls.pause();});
           return;
         }
+        if(active.checkOnPlayback && active.claimed){
+          active.checkOnPlayback=false;
+          active.verifyOwner(active.claimSerial,active.claimGeneration,false);
+        }
         active.publish(!active.claimed);
       } else if (active.claimed && !active.lost) active.publish(false);
     });
@@ -403,22 +415,24 @@ public final class CarMediaLink implements AutoCloseable {
     boolean sent, requesting;
     volatile boolean claimed;
     volatile boolean lost;
-    long lastRequest;
+    volatile long lastRequest;
+    boolean checkOnPlayback;
     long lastRead;
 
     boolean ours(String name) {
-      return identity.equals(name) || ctx.getPackageName().equals(name);
+      return identity.equals(name) || (identity+":"+(android.os.Process.myUid()/100000)).equals(name);
     }
 
-    boolean ownsSource() {
+    boolean ownsSource(){return ours(ownerName());}
+    String ownerName() {
       Parcel data = Parcel.obtain(), reply = Parcel.obtain();
       try {
         data.writeInterfaceToken(MEDIA + "IMediaCenterSvc");
         data.writeStrongBinder(token);
-        if (!media.transact(44, data, reply, 0)) return false;
+        if (!media.transact(44, data, reply, 0)) return null;
         reply.readException();
-        return ours(reply.readString());
-      } catch (Exception unavailable) { return false; }
+        return reply.readString();
+      } catch (Exception unavailable) { return null; }
       finally { data.recycle(); reply.recycle(); }
     }
 
@@ -454,14 +468,15 @@ public final class CarMediaLink implements AutoCloseable {
         selectionDeadline=0;
         status("选源超时 · 请先在飞牛播放一首歌");return;
       }
-      if (!playable && !latest.playing) return;
       selectionDeadline=0;
-      lost=false;
-      publish(true);
-      if(!claimed){lost=true;return;}
-      if (!lost && !latest.playing && playable) {
-        main.post(()->{if(generation==cancelGeneration && current() && ready && claimed && !lost && !latest.playing && playable)controls.play();});
+      // The user can select FN before the first track exists. Advertise the
+      // paused card immediately. Selection alone never invents a song to play.
+      if(!claim(false))return;
+      Info atSelection=latest;
+      if (!atSelection.playing && playable && !atSelection.title.isEmpty()) {
+        main.post(()->{if(generation==cancelGeneration && current() && ready && claimed && !lost && !latest.playing && playable && atSelection.id.equals(latest.id))controls.play();});
       }
+      publish(false);
     }
 
     final int attempt;
@@ -504,7 +519,11 @@ public final class CarMediaLink implements AutoCloseable {
           }
           if (code < FIRST_CALL_TRANSACTION || code > LAST_CALL_TRANSACTION)
             return super.onTransact(code, in, out, flags);
-          if (!current() || getCallingUid() != centerUid || in.dataSize() > 262144) return false;
+          if (!current() || in.dataSize() > 262144) return false;
+          if(getCallingUid()!=centerUid){
+            EventLog.log("OEM","拒绝非媒体中心回调 "+code+" · UID "+getCallingUid()+" / "+centerUid);
+            return false;
+          }
           in.enforceInterface(descriptor);
           try {
             return dispatch.accept(code, in, out);
@@ -681,13 +700,7 @@ public final class CarMediaLink implements AutoCloseable {
           public void run() {
             if (!current() || !ready) return;
             if (selectionDeadline != 0) activate();
-            if (latest.playing && claimed && !lost)
-              try {
-                if (!send(11, p -> p.writeLong(latest.elapsed()))) throw new RemoteException();
-              } catch (Exception e) {
-                fail("车机进度通道断开");
-                return;
-              }
+            if (latest.playing && claimed && !lost)clock();
             worker.postDelayed(this, 1000);
           }
         };
@@ -700,45 +713,84 @@ public final class CarMediaLink implements AutoCloseable {
         if(send(31,p->{p.writeInt(SOURCE);p.writeInt(0);snapshot.write(p);}))published=snapshot;
       }catch(Exception unsupported){EventLog.log("OEM","队列接口不可用");}
     }
-    void publish(boolean select) {
+    private boolean clockFailed;
+    private int claimSerial;
+    private volatile int claimGeneration;
+    private boolean claim(boolean retry) {
+      if(!current() || !ready || (retry && lost))return false;
+      long now=SystemClock.elapsedRealtime();
+      if(!retry && claimed && !lost && now-lastRequest<=600)return true;
+      int serial=++claimSerial,generation=cancelGeneration;
+      claimGeneration=generation;checkOnPlayback=false;
+      // Cancelling a renewal must not revoke a previously accepted source or
+      // its live queue. A refusal or a source-loss callback still blocks both.
+      // Refresh the fast-path timestamp only after both calls have succeeded.
+      if(lost || !claimed){published=null;claimed=false;}
+      sent=false;lost=false;
       try {
-        if (lost || !current() || !ready) return;
-        if (select) {
-          long now=SystemClock.elapsedRealtime();
-          if (!claimed || now-lastRequest>600) {
-            claimed=false;
-            lastRequest=now;
-            if (!send(6,p->{}) && !ownsSource()) {
-              status("媒体中心未授予音源 · 可重新选择飞牛");return;
-            }
-            if (lost || !current() || !send(9,p->p.writeInt(SOURCE))) {
-              status("音源类型未确认");return;
-            }
-            claimed=true;
-          }
-          sent=false;
+        if(!send(6,p->{}) && !ownsSource()){
+          lost=true;claimed=false;status("媒体中心未授予音源 · 可重新选择飞牛");return false;
         }
-        if (!claimed || lost || !current()) return;
-        IBinder fields = callback(MEDIA + "IMusicPlaybackInfo", this::readInfo);
-        if (!send(7, p -> p.writeStrongBinder(fields))) {
-          sent=false;status("播放信息未获接收 · 可重新选择飞牛");return;
-        }
-        if (!sent) {
-          sent = true;
-          status("车机已接收播放信息 · 卡片显示待确认");
-        }
-        if(select)published=null;
-        publishQueue();
-        send(11,p->p.writeLong(latest.elapsed()));
-      } catch (Exception e) {
-        claimed=false;sent=false;status("车机播放信息同步中断 · 可重新选择飞牛");
+        if(lost || !current() || generation!=cancelGeneration)return false;
+        if(!send(9,p->p.writeInt(SOURCE))){lost=true;claimed=false;status("音源类型未确认");return false;}
+        if(lost || !current() || generation!=cancelGeneration)return false;
+        lastRequest=SystemClock.elapsedRealtime();claimed=true;
+        ownership="等待车机确认当前音源";
+        EventLog.log("OEM",retry?"播放后再次提交切源":"已提交飞牛音源和类型");
+        worker.postDelayed(()->verifyOwner(serial,claimGeneration,retry),900);
+        return true;
+      }catch(Exception e){
+        lost=true;claimed=false;status("申请音源失败 · "+e.getClass().getSimpleName());return false;
       }
+    }
+    private void verifyOwner(int serial,int generation,boolean retried){
+      if(!current() || !ready || lost || !claimed || serial!=claimSerial)return;
+      String actual=ownerName();
+      if(!current() || lost || serial!=claimSerial)return;
+      if(ours(actual)){ownership="系统当前音源为飞牛";return;}
+      if(actual==null || actual.isEmpty()){ownership="系统未返回当前音源";return;}
+      ownership="系统仍显示其他音源";
+      // An accepted call may have been queued before FN started playing. Retry
+      // once only for this live request, never after a focus-loss callback.
+      if(!retried && generation==cancelGeneration && latest.playing && SystemClock.elapsedRealtime()-lastRequest<12000){
+        if(claim(true))publish(false);
+      }else{
+        checkOnPlayback=!retried && generation==cancelGeneration;
+        status("系统仍选中其他音源 · 可在更多中手动切换");
+      }
+    }
+    private void clock(){
+      try{
+        if(!send(11,p->p.writeLong(latest.elapsed())))throw new RemoteException();
+        clockFailed=false;
+      }catch(Exception e){
+        if(!clockFailed)EventLog.log("OEM","进度上报失败，保留播放和小窗控制");
+        clockFailed=true;
+      }
+    }
+    void publish(boolean select) {
+      if(lost || !current() || !ready || (select && !claim(false)))return;
+      if(!claimed || lost || !current())return;
+      try {
+        IBinder fields=callback(MEDIA+"IMusicPlaybackInfo",this::readInfo);
+        if(!send(7,p->p.writeStrongBinder(fields))){
+          sent=false;status("小窗未接收歌曲信息，保留播放");return;
+        }
+        if(!sent){sent=true;status("车机已接收播放信息 · 卡片显示待确认");}
+      }catch(Exception e){
+        sent=false;status("小窗同步异常 · "+e.getClass().getSimpleName());return;
+      }
+      if(!current() || lost || !claimed)return;
+      publishQueue();clock();
     }
 
     boolean runControl(int action,JSONObject q,java.util.function.BiConsumer<Boolean,String> reply){
-      if(!current() || !ready || commands==null)return false;
+      // A trusted Play can arrive while the media token is still pending.
+      // beforePlay handles its timeout and a later Pause cancels it.
+      if(!current() || (!ready && action!=0x2000001 && action!=0x2000002 && action!=0x2002000) || commands==null)return false;
+      if(action==0x2000001)EventLog.log("OEM",ready?"收到车机播放键":"注册中收到播放键");
       return main.post(()->{
-        if(!current() || !ready)return;
+        if(!current()){reply.accept(false,"播放会话已更换");return;}
         if(action==-2 && (lost || !claimed || !queue.listId.equals(q.optString("listId")))){reply.accept(false,"队列已更新");return;}
         commands.run(action,q,(ok,msg)->{if(current())reply.accept(ok,msg);});
       });
@@ -760,6 +812,7 @@ public final class CarMediaLink implements AutoCloseable {
         String selected = data.readString();
         if (selected != null && !selected.isEmpty()) {
           lost=!ours(selected);
+          ownership=lost?"系统已切换到其他音源":"系统当前音源为飞牛";
           worker.post(()->{
             if(!current() || !ready)return;
             if(!ours(selected)){
@@ -782,7 +835,7 @@ public final class CarMediaLink implements AutoCloseable {
       }
       if (reply == null) return false;
       if (op == 8) {
-        boolean ok = data.readInt() == SOURCE && current() && ready;
+        boolean ok = data.readInt() == SOURCE && current();
         if (ok) recover(true);
         reply.writeNoException();
         reply.writeInt(ok ? 1 : 0);
@@ -825,7 +878,8 @@ public final class CarMediaLink implements AutoCloseable {
         }catch(Exception invalid){return false;}
         int action=actions[op-41];
         boolean accepted=runControl(action,q,(ok,msg)->worker.post(()->widgetResult(receiver,method,ok,msg)));
-        reply.writeNoException();reply.writeInt(accepted?1:0);return true;
+        if(!accepted)worker.post(()->widgetResult(receiver,method,false,"车机播放服务未就绪"));
+        reply.writeNoException();reply.writeInt(1);return true;
       }
       if(op==18 || op==26 || op==36 || op==7){
         JSONObject q=new JSONObject();
@@ -882,7 +936,7 @@ public final class CarMediaLink implements AutoCloseable {
           open.writeToParcel(reply, 0);
           break;
         case 2:
-          reply.writeString(v.title);
+          reply.writeString(v.title.isEmpty()?"飞牛音乐":v.title);
           break;
         case 3:
           reply.writeString(v.artist);
@@ -940,7 +994,7 @@ public final class CarMediaLink implements AutoCloseable {
           break;
         case 44:reply.writeInt(ctx.getApplicationInfo().icon);break;
         case 47:
-          reply.writeInt(((v.actions&6)!=0?2:0)|((v.actions&16)!=0?4:0)|((v.actions&32)!=0?1:0));
+          reply.writeInt(((v.actions&6)!=0 || v.title.isEmpty()?2:0)|((v.actions&16)!=0?4:0)|((v.actions&32)!=0?1:0));
           break;
         case 48:reply.writeInt((v.actions&256)!=0?1:0);break;
         case 49:case 50:reply.writeInt(3);break;

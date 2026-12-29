@@ -97,15 +97,19 @@ def main():
 
     if not apktool.is_file():
         raise SystemExit("Set APKTOOL_JAR to apktool.jar")
-    if hashlib.sha256(official.read_bytes()).hexdigest() != '784366596a73919a7867a9ed67f3f1ca862bf5e76da8c30558489894a805a838':
-        raise SystemExit('This adapter requires FN Music 1.1.3 build 113016 (verified input).')
     if out == official:
         raise SystemExit('Choose a separate output path')
     import tempfile
     work.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='car-', dir=work))
 
-    # 1. Compile the self-contained bridge dex (support-v4 compat classes are supplied by the host APK).
+    bridge_dex = compile_bridge(work, sdk, bt, props, media_aar, core_aar, args.checks)
+    unsigned = build_shell(work, apktool, official)
+    assemble(unsigned, bridge_dex, bt, props, out)
+
+
+def compile_bridge(work, sdk, bt, props, media_aar, core_aar, checks):
+    # Compile the self-contained bridge dex (support-v4 compat classes are supplied by the host APK).
     classes = work / "classes"
     dexout = work / "dexout"
     classes.mkdir()
@@ -126,18 +130,35 @@ def main():
         + sorted(str(p) for p in classes.rglob("*.class")))
     bridge_dex = dexout / "classes.dex"
     # Compile tests against these classes before the lengthy host rebuild.
-    if args.checks:
+    if checks:
         build_checks(work, sdk, bt, props, classpath, classes)
+    return bridge_dex
 
-    # 2. Decode only the official Android shell.
+
+def assemble(unsigned, bridge_dex, bt, props, out):
+    insert_dex(unsigned, bridge_dex)
+    aligned = unsigned.parent / "aligned.apk"
+    run([bt / "zipalign.exe", "-f", "-p", "4", unsigned, aligned])
+    sign(bt, props, aligned, out)
+
+
+def verify_input(official):
+    if hashlib.sha256(official.read_bytes()).hexdigest() != '784366596a73919a7867a9ed67f3f1ca862bf5e76da8c30558489894a805a838':
+        raise SystemExit('This adapter requires FN Music 1.1.3 build 113016 (verified input).')
+
+
+def build_shell(work, apktool, official):
+    # The unchanged host can be built independently of the Java adapter.
+    verify_input(official)
+    # Decode only the official Android shell.
     decoded = work / "app"
     run(["java", "-jar", apktool, "d", "-f", "-o", decoded, official])
 
     # Draw Android controls while the Flutter surface is warming up on cold start.
     delegate = decoded / 'smali_classes2/io/flutter/embedding/android/FlutterActivityAndFragmentDelegate.smali'
     patch(delegate, '    invoke-direct {p0, p1}, Lio/flutter/embedding/android/FlutterActivityAndFragmentDelegate;->delayFirstAndroidViewDraw(Lio/flutter/embedding/android/FlutterView;)V', '    nop    # draw the native pane immediately')
-    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113021')
-    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.3')
+    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113022')
+    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.4')
     app_smali = decoded / "smali_classes2/com/trim/music/App.smali"
     patch(
         app_smali,
@@ -241,14 +262,9 @@ def main():
     for name in ("zeekr_media_config.xml", "oem_artwork_paths.xml"):
         shutil.copyfile(ROOT / "res/xml" / name, xml_dir / name)
 
-    # 3. Rebuild, append our dex, align and sign with the project release key.
     unsigned = work / "unsigned.apk"
     run(["java", "-jar", apktool, "b", "-f", "-o", unsigned, decoded])
-    insert_dex(unsigned, bridge_dex)
-    aligned = work / "aligned.apk"
-    run([bt / "zipalign.exe", "-f", "-p", "4", unsigned, aligned])
-
-    sign(bt, props, aligned, out)
+    return unsigned
 
 
 def build_checks(work, sdk, bt, props, classpath, classes):

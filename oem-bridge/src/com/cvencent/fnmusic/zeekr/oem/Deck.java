@@ -196,11 +196,7 @@ final class Deck extends FrameLayout {
     controls = row(); controls.setGravity(Gravity.CENTER); footer.addView(controls, wide(84));
     mode = button("顺序", v -> playbackMode()); controls.addView(mode,weight());
     controls.addView(new Transport(-1,"上一首",v -> b.skip(false)), weight());
-    play = new Transport(0,"播放", v -> {
-      if(b.controls==null)return;
-      if(b.pauseAvailable())b.pausePlayback();
-      else b.beforePlay(()->{if(b.controls!=null)b.controls.play();});
-    });
+    play = new Transport(0,"播放", v -> b.playPressed());
     controls.addView(play, fixed(72,72));
     controls.addView(new Transport(1,"下一首",v -> b.skip(true)),weight());
     controls.addView(button("语音",v -> Picker.open(host,true)),weight());
@@ -464,7 +460,8 @@ final class Deck extends FrameLayout {
   }
   void diagnostics() {
     DriveMenu options=new DriveMenu(this,"车机连接状态");
-    options.note(b.status+"\n"+(b.controls==null?"等待媒体会话":"已连接媒体会话")+"    队列 "+b.queue.size()+" 首    "+b.lyricsStatus());
+    options.item(b.standardMode()?"切换到车机联动":"切换到标准安卓播放","切换   ›",false,b::toggleCarMode);
+    options.note(b.playbackReport());
     options.item("底栏高度","调整   ›",false,this::adjustDock);
     options.note(EventLog.recent());options.show();
   }

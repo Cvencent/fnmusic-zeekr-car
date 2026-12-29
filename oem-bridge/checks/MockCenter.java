@@ -4,6 +4,7 @@ import android.os.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.concurrent.CountDownLatch;
 import org.json.JSONObject;
 
 /** Test process only. Deliberately starts with another player's source selected. */
@@ -16,7 +17,11 @@ public final class MockCenter {
   public volatile int published,queueCount,requests;
   public final List<Integer> operations=new java.util.concurrent.CopyOnWriteArrayList<>();
   final IBinder token=new Binder();
-  public volatile boolean holdRegistration,refuseType;
+  public volatile boolean holdRegistration,refuseType,failProgress,failInfo,delayOwner;
+  public volatile CountDownLatch slowInfo,holdRenewal;
+  public final CountDownLatch renewing=new CountDownLatch(1);
+  public final CountDownLatch cardEntered=new CountDownLatch(1);
+  public volatile String registeredPackage="";
   public volatile int registrations,missedCallbacks;
   private volatile IBinder expiredGrant;
   public boolean staleGrantIgnored()throws RemoteException{
@@ -85,11 +90,27 @@ public final class MockCenter {
       require(in.readStrongBinder()==token);
       switch(op){
         case 5:out.writeInt(1);break;
-        case 6:requests++;if(!deny)owner="com.trim.music";out.writeInt(deny?0:1);break;
+        case 6:
+          requests++;
+          if(holdRenewal!=null)try{
+            renewing.countDown();
+            holdRenewal.await(5,java.util.concurrent.TimeUnit.SECONDS);
+          }catch(InterruptedException ex){Thread.currentThread().interrupt();}
+          if(!deny && (!delayOwner || requests>1))owner="com.trim.music";
+          out.writeInt(deny?0:1);break;
         case 8:require(in.createIntArray()[0]==6);break;
-        case 9:require(in.readInt()==6 && owner.equals("com.trim.music"));if(refuseType)return false;break;
-        case 7:require(owner.equals("com.trim.music"));info=in.readStrongBinder();title=field(info,2);lyric=field(info,12);published++;out.writeInt(1);break;
-        case 11:require(in.readLong()>=0);break;
+        case 9:require(in.readInt()==6 && (delayOwner || owner.equals("com.trim.music")));if(refuseType)return false;break;
+        case 7:
+          if(delayOwner && !owner.equals("com.trim.music")){out.writeInt(0);break;}
+          require(owner.equals("com.trim.music"));
+          if(failInfo)throw new RemoteException("card read failed");
+          if(slowInfo!=null)try{
+            cardEntered.countDown();
+            slowInfo.await(6,java.util.concurrent.TimeUnit.SECONDS);
+          }catch(InterruptedException ex){Thread.currentThread().interrupt();}
+          finally{slowInfo.countDown();}
+          info=in.readStrongBinder();title=field(info,2);lyric=field(info,12);published++;out.writeInt(1);break;
+        case 11:if(failProgress)throw new RemoteException("progress failed");require(in.readLong()>=0);break;
         case 31:require(in.readInt()==6 && in.readInt()==0);queueCount=in.readInt();break;
         case 44:out.writeString(owner);break;
         default:return false;
@@ -104,7 +125,7 @@ public final class MockCenter {
       try{
         switch(method){
           case "mediaCenterRegisterMusicNew":
-            require(arg.contains("com.trim.music"));++registrations;
+            registeredPackage=arg.substring(2);require(registeredPackage.equals("com.trim.music"));++registrations;
             if(registrations<=missedCallbacks){expiredGrant=endpoint(cb,1);break;}
             control=endpoint(cb,2);waitingGrant=endpoint(cb,1);
             if(!holdRegistration)releaseRegistration();break;

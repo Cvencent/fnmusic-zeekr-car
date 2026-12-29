@@ -133,7 +133,9 @@ final class NativeQueue {
     String message="未能读取飞牛播放队列";
     long closeBy,confirmBy;
     float previousOffset=Float.NaN,from=Float.NaN;
-    int layoutBottom=-1,stalls;
+    int layoutBottom=-1,scrollId,scrollDirection;
+    long scrollAt;
+    boolean retriedScroll;
     String priorPage="";
     long stableSince;
     boolean rescanned;
@@ -154,7 +156,7 @@ final class NativeQueue {
       success=ok;message=msg;
       Entry close=p.action("关闭");
       if(close!=null && close.id==closeId && header(p)!=null && c.surface.doAction(close,ACTION_CLICK)){
-        closing=true;closeBy=SystemClock.elapsedRealtime()+2200;later(85);
+        closing=true;closeBy=SystemClock.elapsedRealtime()+(target==READ && song==null?5000:2200);later(85);
       }else finish(false,"队列页面已变化");
     }
     public void run(){
@@ -165,7 +167,9 @@ final class NativeQueue {
         Entry head=header(p);
         if(closing){
           if((head!=null || p.has("对话框") || p.items.isEmpty() || (!selected && opener(p,b.title)==null)) && now<closeBy){later(90);return;}
-          if(head!=null || p.has("对话框")){finish(false,"队列尚未关闭");return;}
+          if(head!=null || p.has("对话框")){
+            finish(false,(success?"":message+" · ")+"队列尚未关闭");return;
+          }
           if(selected){
             boolean playing=b.playing() && usingRows() && currentId()==song.getQueueId();
             if(!playing && !abort && now<confirmBy){later(130);return;}
@@ -206,7 +210,12 @@ final class NativeQueue {
           if(mode==2 || mode==1){invalidate();mode=actual;}
           taps++;previous=mode;later(95);return;
         }
-        if(expected<0)expected=count;
+        if(expected<0){
+          expected=count;
+          // Budget extra time only for a verified multi-track scan. Never
+          // extend a play/skip command or renew time on repeated frames.
+          if(song==null && count>1 && count<=100)deadline=Math.max(deadline,started+15000);
+        }
         if(count!=expected || (song!=null && (!usingRows() || count!=labels.size() || !nativeRows.contains(song)))){close(p,false,"队列已更新");return;}
         if(count>100){close(p,false,"当前队列超过车机同步上限");return;}
         readRows(p);
@@ -214,7 +223,24 @@ final class NativeQueue {
     }
     void scroll(Page p,int direction){
       if(p.songList==null || ++turns>32 || !c.surface.doAction(p.songList,direction)){close(p,false,"无法确认完整队列");return;}
-      from=p.listOffset;stalls=0;previousOffset=Float.NaN;later(280);
+      from=p.listOffset;scrollAt=SystemClock.elapsedRealtime();scrollId=p.songList.id;
+      scrollDirection=direction;retriedScroll=false;previousOffset=Float.NaN;later(280);
+    }
+    // Acknowledging a scroll action is different from rendering the next page.
+    // Keep the same request pending across slow frames and transient layouts.
+    boolean waitingForScroll(Page p){
+      if(Float.isNaN(from))return false;
+      if(p.songList==null)return true;
+      float distance=scrollDirection==ACTION_SCROLL_FORWARD?p.listOffset-from:from-p.listOffset;
+      if(distance>=1)return false;
+      if(!retriedScroll && SystemClock.elapsedRealtime()-scrollAt>=3500 &&
+          p.songList.id==scrollId && Math.abs(distance)<1){
+        retriedScroll=true;
+        if(!c.surface.doAction(p.songList,scrollDirection)){
+          close(p,false,"队列翻页未确认");return true;
+        }
+      }
+      return true;
     }
     void readRows(Page p){
       // The sheet slides into place while the inner scroll offset is already zero.
@@ -223,7 +249,11 @@ final class NativeQueue {
       if(layoutBottom!=bottom || Float.isNaN(previousOffset) || Math.abs(previousOffset-p.listOffset)>.5f){
         layoutBottom=bottom;previousOffset=p.listOffset;priorPage="";
       }
-      if(!Float.isNaN(from) && Math.abs(p.listOffset-from)<1 && ++stalls<5){later(110);return;}
+      if(waitingForScroll(p)){
+        priorPage="";
+        if(job==this && !closing)later(130);
+        return;
+      }
       List<Entry> page=new ArrayList<>();
       StringBuilder frame=new StringBuilder();
       for(Entry e:p.items)if(e.tap() && e.label.contains("\n") && !e.title().isEmpty() && e.rect.width()>p.width*.55f){

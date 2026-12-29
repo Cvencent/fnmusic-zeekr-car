@@ -153,7 +153,7 @@ final class Cockpit extends FrameLayout {
     thumb=new ImageView(getContext());thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);thumb.setBackground(d.round(PANEL,9));thumb.setClipToOutline(true);meta.addView(thumb,d.fixed(60,60));
     LinearLayout text=d.col();text.setGravity(Gravity.CENTER_VERTICAL);meta.addView(text,d.weight());song=d.label("",20,INK);song.setTypeface(Typeface.DEFAULT_BOLD);by=d.label("",15,DIM);text.addView(song,wrap());text.addView(by,wrap());
     bar.addView(d.new Transport(-1,"上一首",v->d.controls.getChildAt(1).performClick()),d.fixed(80,68));
-    play=d.new Transport(0,"播放",v->d.play.performClick());bar.addView(play,d.fixed(60,60));
+    play=d.new Transport(0,"播放",v->d.b.playPressed());bar.addView(play,d.fixed(60,60));
     bar.addView(d.new Transport(1,"下一首",v->d.controls.getChildAt(3).performClick()),d.fixed(80,68));
     bar.addView(d.button("歌词",v->open(1)),d.fixed(92,56));bar.addView(d.button("队列",v->open(2)),d.fixed(92,56));
     searchBar=d.row();query=new EditText(new android.view.ContextThemeWrapper(getContext(),android.R.style.Theme_Material_NoActionBar));
@@ -211,6 +211,7 @@ final class Cockpit extends FrameLayout {
     if(d.menu!=null && d.menu.isShowing())return;
     keyboard(false);
     DriveMenu menu=new DriveMenu(d,"更多");
+    menu.item("切到飞牛音源","切换   ›",false,d.b::switchSource);
     menu.item("车机连接状态","查看   ›",false,d::diagnostics);
     menu.item("底栏高度",(d.dockPercent==0?"系统":d.dockPercent+"%")+"   ›",false,d::adjustDock);
     menu.item("悬浮歌词",d.b.overlay.label()+"   ›",false,()->d.b.overlay.settings(d));
@@ -294,13 +295,18 @@ final class Cockpit extends FrameLayout {
       else if(d.sky.getDrawable() instanceof BitmapDrawable)thumb.setImageBitmap(((BitmapDrawable)d.sky.getDrawable()).getBitmap());
       d.glass.enter(thumb,0,230);
     }
-    for(int i=1;i<=3;i++){bar.getChildAt(i).setEnabled(ready&&d.b.controls!=null);bar.getChildAt(i).setAlpha(ready?1:.45f);}
-    play.setContentDescription(d.b.pauseAvailable()?"暂停":"继续播放");play.invalidate();progress(d.b.position());
+    for(int i=1;i<=3;i++){
+      View button=bar.getChildAt(i);
+      boolean enabled=button==play || (ready && d.b.controls!=null);
+      button.setEnabled(enabled);button.setAlpha(enabled?1:.45f);
+    }
+    play.setContentDescription(d.b.pauseAvailable()?"暂停":ready?"继续播放":"播放");play.invalidate();progress(d.b.position());
     if(!d.full && !manual)d.header.setVisibility(ready||(!active && mode!=0)?VISIBLE:INVISIBLE);
     if(!ready && !active && mode!=0 && !d.full)d.hint.setText("可在左侧继续操作，返回曲库后恢复横屏");
   }
   void subtitle(){
-    String text=d.b.title.isEmpty()?"选择歌曲开始播放":d.b.liveLine.isEmpty()?d.b.artist:d.b.liveLine;
+    String text=d.b.playHint();
+    if(text.isEmpty())text=d.b.title.isEmpty()?"选择歌曲开始播放":d.b.liveLine.isEmpty()?d.b.artist:d.b.liveLine;
     if(!text.contentEquals(by.getText()))by.setText(text);
   }
   void progress(long p){meter.setProgress(d.b.length>0?(int)(p*10000/d.b.length):0);}
@@ -323,7 +329,17 @@ final class Cockpit extends FrameLayout {
   boolean tap(Entry e){
     pendingPlay="";d.b.cancelVoice();d.b.cancelStart();
     if(preview!=0 && goal!=0){if(e!=null && !e.label.isEmpty()){queuedLabel=e.label;queuedTap=true;}return false;}
-    return hostTap(e);
+    if(e==null)return false;
+    Entry roam=mode==HOME?current.action("漫游"):null;
+    boolean playRequest=(roam!=null && roam.id==e.id) || e.label.matches("播放|播放全部|随机|漫游") ||
+        (mode!=SETS && e.label.contains("\n") && !e.sub().matches("\\d+\\s*首.*") && !e.title().matches("单曲|歌曲|歌手|专辑|歌单|综合"));
+    if(!playRequest)return dispatchTap(e,false);
+    int page=mode,serial=d.b.searchSerial;
+    d.b.beforeTouchPlay(()->{
+      if(!touchPageReady(page,serial)){d.b.toast("页面已变化，请重新选择");return;}
+      dispatchTap(e,true);
+    });
+    return true;
   }
   void voiceTap(Entry e,com.cvencent.fnmusic.zeekr.car.playback.RequestMatch req){
     voiceTap(e,req,null);
@@ -345,15 +361,44 @@ final class Cockpit extends FrameLayout {
       }else d.b.endRequest(req,"选歌结果已变化，请重新搜索");
     });
   }
-  boolean hostTap(Entry e){
-    if(e==null)return false;
-    boolean playRequest=e.label.matches("播放|播放全部|随机|漫游") || (mode!=SETS && e.label.contains("\n") && !e.sub().matches("\\d+\\s*首.*"));
-    if(!playRequest)return dispatchTap(e,false);
-    int page=mode,serial=d.b.searchSerial;
-    d.b.beforePlay(()->{
-      if(d.b.screen==d && page==mode && !manual && goal==0 && serial==d.b.searchSerial && isShown())dispatchTap(e,true);
-    });
-    return true;
+  boolean touchPageReady(int page,int serial){
+    return readyForVoice() && isShown() && !manual && !d.full && mode==page && preview==0 && serial==d.b.searchSerial;
+  }
+  long homeDrawnAt;
+  boolean playFirstVisible(){
+    long now=SystemClock.uptimeMillis();
+    // A visible split-screen player can lose window focus to the system card.
+    if(!visiblePlayer() || !isShown() || manual || d.full || mode!=HOME || preview!=0 ||
+        drawnMode!=HOME || returning || unknownSince!=0 ||
+        !pendingPlay.isEmpty() || d.b.queueBusy() || d.b.searching() || now<after || now-homeDrawnAt<210 ||
+        loading.getVisibility()==VISIBLE || d.menu!=null || !current.home())return false;
+    try{
+      Page p=surface.snapshot();
+      if(!p.home() || p.editors!=0 || identify(p)!=HOME || !fingerprint.equals(HOME+"/"+p.key()))return false;
+      if(cached[HOME]==null)return false;
+      ArrayList<Entry> rows=tracks(p),rendered=tracks(cached[HOME]);
+      if(rows.isEmpty() || rendered.isEmpty())return false;
+      Entry first=rows.get(0);
+      if(first.id!=rendered.get(0).id)return false;
+      if(first.title().isEmpty() || first.sub().isEmpty() || first.sub().matches("\\d+\\s*首.*") ||
+          !new Rect(0,0,p.width,p.height).contains(first.rect))return false;
+      // FN exposes both a shortcut and a section called 最近播放. The section
+      // is the bounding rectangle of its rows, not a label above them.
+      boolean history=false;
+      for(Entry e:p.items){
+        if(!e.rect.contains(first.rect))continue;
+        if(e.label.equals("最近播放") && e.rect.top<first.rect.top)history=true;
+        if(e.label.matches("收藏|最近添加.*|漫游|推荐.*|歌单"))return false;
+      }
+      if(!history)return false;
+      for(Map.Entry<TextView,Entry> cell:displayed.entrySet()){
+        Entry shown=cell.getValue();TextView name=cell.getKey();
+        if(first.id==shown.id && first.label.equals(shown.label) && first.rect.equals(shown.rect) &&
+            first.title().contentEquals(name.getText()) && name.isShown() && name.getGlobalVisibleRect(new Rect()))
+          return dispatchTap(first,true);
+      }
+    }catch(ReflectiveOperationException | RuntimeException | LinkageError unavailable){return false;}
+    return false;
   }
   boolean dispatchTap(Entry e,boolean playRequest){
     if(!surface.doAction(e,AccessibilityNodeInfo.ACTION_CLICK)){goal=0;d.b.toast("页面已更新，请重新选择");fingerprint="";return false;}
@@ -368,7 +413,7 @@ final class Cockpit extends FrameLayout {
     move(target,identify(current));
   }
   void move(Entry target,int from){
-    if(hostTap(target)){leaving=from;candidate=0;routeDeadline=SystemClock.uptimeMillis()+5500;}
+    if(dispatchTap(target,false)){leaving=from;candidate=0;routeDeadline=SystemClock.uptimeMillis()+5500;}
     else {discardPreview();selectTab(mode);navPending(false);}
   }
   void route(Page p,int next){
@@ -408,7 +453,10 @@ final class Cockpit extends FrameLayout {
     if(returning && next==0){restorePage(p,now);return;}
     returning=false;current=p;
     if(leaving!=0){
-      if(now>=routeDeadline){
+      // The playlist tab passes through the library. If the first rendered
+      // frame arrives late, keep the original destination until its deadline.
+      boolean viaLibrary=goal==SETS && leaving!=LIB && now<goalDeadline && (next==LIB || next==leaving || next==0);
+      if(now>=routeDeadline && !viaLibrary){
         // The search editor can arrive after the keyboard. Do not abandon an active
         // request or tap a second time while Flutter is still replacing the old page.
         boolean awaitingSearch=goal==SEARCH && d.b.searching();
@@ -570,9 +618,10 @@ final class Cockpit extends FrameLayout {
       }
     });
   }
-  boolean readyForVoice(){
+  boolean readyForVoice(){return visiblePlayer() && d.host.hasWindowFocus();}
+  private boolean visiblePlayer(){
     return d.b.screen==d && d.b.overlay.foreground && isAttachedToWindow() && getWindowVisibility()==VISIBLE &&
-        !d.host.isFinishing() && !d.host.isDestroyed() && d.host.hasWindowFocus() &&
+        !d.host.isFinishing() && !d.host.isDestroyed() &&
         active && !small && !disabled && goal==0 && leaving==0;
   }
   void voice(com.cvencent.fnmusic.zeekr.car.playback.RequestMatch req,String group,boolean browse){
@@ -623,7 +672,7 @@ final class Cockpit extends FrameLayout {
               }
               d.root.postDelayed(this,150);return;
             }else{
-              Entry item=current.action(group);if(item==null || !hostTap(item)){d.b.endRequest(req,"曲库暂时没有这个分类");return;}
+              Entry item=current.action(group);if(item==null || !dispatchTap(item,false)){d.b.endRequest(req,"曲库暂时没有这个分类");return;}
               requested=group;
             }
             submittedVoice=true;waitUntil=now+600;
@@ -687,6 +736,7 @@ final class Cockpit extends FrameLayout {
   LinearLayout section(){LinearLayout col=d.col();content.addView(col,d.fill());return col;}
   ScrollView scroll(){ScrollView sc=new ScrollView(getContext());sc.setVerticalScrollBarEnabled(false);sc.setFillViewport(true);return sc;}
   void home(Page p){
+    homeDrawnAt=SystemClock.uptimeMillis();
     LinearLayout col=section();LinearLayout top=d.row();col.addView(top,new LinearLayout.LayoutParams(-1,Math.max(u(96),Math.round(hh*.43f))));
     FrameLayout art=new FrameLayout(getContext());art.setBackground(d.round(PANEL,26));art.setClipToOutline(true);top.addView(art,d.weight());
     panorama=new ImageView(getContext());panorama.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -820,10 +870,10 @@ final class Cockpit extends FrameLayout {
       }
       return true;
     }
-    String operation=pendingPlay,expected=restoreTitle;int page=restoreMode;
+    String operation=pendingPlay,expected=restoreTitle;int page=restoreMode,serial=d.b.searchSerial;
     pendingPlay="";
-    d.b.beforePlay(()->{
-      if(d.b.screen!=d || !isShown() || manual || mode!=page || goal!=0 || leaving!=0 || !d.host.hasWindowFocus())return;
+    d.b.beforeTouchPlay(()->{
+      if(!touchPageReady(page,serial)){d.b.toast("页面已变化，请重新选择歌单");return;}
       try{
         Page fresh=surface.snapshot();Entry action=fresh.collectionAction(operation);
         if(identify(fresh)==page && action!=null && action.id==button.id && action.rect.equals(button.rect) &&

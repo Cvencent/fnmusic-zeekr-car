@@ -69,14 +69,15 @@ final class CarCommands {
   }
   private void execute(int op,JSONObject q,String id,BiConsumer<Boolean,String> done){
     String message; BooleanSupplier confirmed;
+    boolean firstPlay=op==0x2000001 && b.title.isEmpty();
     try {
       switch(op){
         case 0x10000001: case 0x10000002:
           String reply=op==0x10000001?b.title:b.artist;
           done.accept(!reply.isEmpty(),reply.isEmpty()?"暂未收到歌曲信息":(op==0x10000001?"这首歌叫":"歌手是")+reply);return;
         case 0x2000001:
-          if(!b.playing())b.controls.play();
-          confirmed=b::playing;message="正在播放";break;
+          if(!b.playCurrentOrRecent()){done.accept(false,"请在飞牛首页选择歌曲");return;}
+          confirmed=()->b.playing() && (!firstPlay || (!b.title.isEmpty() && b.position()>0));message="正在播放";break;
         case 0x2000002: case 0x2002000:
           boolean stop=op==0x2002000 && b.can(ACTION_STOP);
           if(stop){b.pauseRequested();b.controls.stop();}else b.pausePlayback();
@@ -121,9 +122,13 @@ final class CarCommands {
           confirmed=()->playingItem(match);message="正在播放所选歌曲";break;
         default:done.accept(false,"暂不支持这条指令");return;
       }
-      long until=SystemClock.elapsedRealtime()+(op==-2 || op==0x2000004 || op==0x2000008 ? 12000 : 5000);
+      // The first HLS request also loads the track and creates the decoder.
+      // Dispatch immediately. Only the asynchronous confirmation gets extra time.
+      int generation=b.playGeneration();
+      long until=SystemClock.elapsedRealtime()+(firstPlay?20000:op==-2 || op==0x2000004 || op==0x2000008 ? 12000 : 5000);
       b.main.postDelayed(new Runnable(){public void run(){
         if(b.controls==null){done.accept(false,"播放服务已停止");return;}
+        if(firstPlay && generation!=b.playGeneration()){done.accept(false,"播放请求已取消");return;}
         if(op==-2 && (selection!=q || !currentQueue(q))){done.accept(false,"选歌请求已失效");return;}
         if(confirmed.getAsBoolean()){done.accept(true,message);return;}
         if(SystemClock.elapsedRealtime()>=until)done.accept(false,"尚未确认执行结果");else b.main.postDelayed(this,160);
