@@ -20,16 +20,19 @@ final class Cockpit extends FrameLayout {
   Bitmap thumbArt;
   // Only validated 100px track crops. Never recycle on eviction: Deck may still display one.
   final android.util.LruCache<String,Bitmap> listCovers=new android.util.LruCache<>(64);
+  private static final java.util.regex.Pattern UNKNOWN_ARTIST=java.util.regex.Pattern.compile("(?i)未知(歌手|艺术家)?|unknown( artist)?|<unknown>|-");
+  private static final java.util.regex.Pattern ARTIST_BREAK=java.util.regex.Pattern.compile("\\s+[·•|–—-]\\s+");
+  private static final java.util.regex.Pattern TRACK_COUNT=java.util.regex.Pattern.compile("\\d+\\s*首.*");
   static String coverKey(String title,String artist){
     if(title==null || artist==null)return "";
     title=title.trim();artist=artist.trim();
     if(title.isEmpty() || artist.isEmpty() || title.contains("\n") || artist.contains("\n") ||
-        artist.matches("(?i)未知(歌手|艺术家)?|unknown( artist)?|<unknown>|-"))return "";
+        UNKNOWN_ARTIST.matcher(artist).matches())return "";
     return "track/"+title+"\n"+artist;
   }
   static String rowCoverKey(Entry e){
     String[] lines=songKey(e).split("\n",3);
-    return lines.length<2?"":coverKey(e.title(),lines[1].split("\\s+[·•|–—-]\\s+",2)[0]);
+    return lines.length<2?"":coverKey(e.title(),ARTIST_BREAK.split(lines[1],2)[0]);
   }
   Bitmap matchedCover(String title,String artist){
     Bitmap bmp=listCovers.get(coverKey(title,artist));
@@ -143,7 +146,16 @@ final class Cockpit extends FrameLayout {
     if(active && !manual && !d.originalWide() && unknownSince!=0){schedule(160);return;}
     if(!busy && loading.getVisibility()==VISIBLE)navPending(false);
     boolean quiet=d.originalWide() && !busy && !d.b.voiceBusy();
-    schedule(quiet?(active?1300:650):busy||now<fastUntil?Math.max(32,after-now):active?390:750);
+    long delay=active?390:750;
+    if(quiet)delay=active?1300:650;
+    else if(busy || now<fastUntil)delay=Math.max(32,after-now);
+    else if(active && mode==SEARCH && isShown() && !manual && !returning && !d.b.voiceBusy() && pendingPlay.isEmpty()){
+      // A tap or an edit schedules its own wake-up. Check the host more closely
+      // while awaiting a reply, less often once the visible art has settled.
+      if(searchState.status==SearchState.Status.LOADING)delay=150;
+      else if(searchState.status==SearchState.Status.RESULTS && now>transitionUntil && covers==null && coverRechecks==0)delay=780;
+    }
+    schedule(delay);
   }};
   Cockpit(Deck deck){
     super(deck.host);d=deck;surface=new MusicSurface(d.flutter);
@@ -237,9 +249,20 @@ final class Cockpit extends FrameLayout {
   void show(){
     boolean on=active&&!small&&!d.full&&!manual&&!disabled&&!d.originalWide();
     d.setImportantForAccessibility(on?IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS:IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-    setVisibility(on?VISIBLE:GONE);d.syncMotion();
+    setVisibility(on?VISIBLE:GONE);
+    // This opaque full-window layer covers the entire second player. Keep its
+    // measurements and session alive, but don't composite its backdrop underneath.
+    float deckAlpha=on?0f:1f;
+    if(d.getAlpha()!=deckAlpha){
+      d.setAlpha(deckAlpha);
+      if(!on)d.updateSeek(d.b.position());
+    }
+    d.syncMotion();
     d.flutter.setImportantForAccessibility(on||d.full?IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS:IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-    if(!d.full)d.expand.setText(manual?"车机":"全屏");
+    if(!d.full){
+      String action=manual?"车机":"全屏";
+      if(!action.contentEquals(d.expand.getText()))d.expand.setText(action);
+    }
     if(!on && !d.full && !manual && !small && mode==0) d.hint.setText("登录飞牛音乐，打开你的车载曲库");
     d.header.setVisibility(!on && d.b.title.isEmpty() && !manual && !d.full ? INVISIBLE : VISIBLE);
   }
@@ -378,7 +401,34 @@ final class Cockpit extends FrameLayout {
     }
     cancelDismiss();if(mode==SEARCH || preview==SEARCH){resetSearch();keyboard(false);}
     discardPreview();goal=dest;steps=0;after=0;pendingPlay="";goalDeadline=SystemClock.uptimeMillis()+12000;
+    searchAnchor=null;searchWaitUntil=0;
+    // A slow render can block the posted watch for the entire route budget.
+    // Compare the toolbar already shown with a fresh snapshot in the tap callback.
+    if(dest==SEARCH && (mode==HOME || mode==LIB) && leaving==0 && active && !returning && !manual
+        && isShown() && d.host.hasWindowFocus() && !d.b.searching()){
+      searchAnchor=searchButton(current);
+      if(searchAnchor!=null){
+        Page fresh=null;
+        try{fresh=surface.snapshot();}catch(ReflectiveOperationException | RuntimeException unavailable){/* Observe again below. */}
+        Entry target=fresh!=null && identify(fresh)==mode?searchButton(fresh):null;
+        boolean ready=sameSearchButton(target);
+        searchAnchor=null;
+        if(ready){
+          steps++;move(target,mode,fresh);
+          if(goal==0)return;
+        }
+      }
+    }
     selectTab(dest);previewTab(dest);navPending(true);schedule(0);
+  }
+  private Entry searchButton(Page p){
+    if(p.editors!=0 || !p.tabs() || p.has("对话框") || p.has("退出登录"))return null;
+    Entry icon=p.glass();
+    return icon==null?p.action("搜索"):icon;
+  }
+  private boolean sameSearchButton(Entry e){
+    return e!=null && searchAnchor!=null && searchAnchor.id==e.id && searchAnchor.rect.equals(e.rect)
+        && searchAnchor.label.equals(e.label);
   }
   public boolean onInterceptTouchEvent(MotionEvent ev){
     if(ev.getActionMasked()==MotionEvent.ACTION_DOWN){
@@ -496,27 +546,45 @@ final class Cockpit extends FrameLayout {
     if(target==null){goal=0;nativePage();return;}
     move(target,identify(current));
   }
-  void move(Entry target,int from){
-    if(dispatchTap(target,false)){leaving=from;candidate=0;routeDeadline=SystemClock.uptimeMillis()+5500;}
+  void move(Entry target,int from){move(target,from,null);}
+  private void move(Entry target,int from,Page fresh){
+    if(dispatchTap(target,false,fresh)){leaving=from;candidate=0;routeDeadline=SystemClock.uptimeMillis()+5500;}
     else {discardPreview();selectTab(mode);navPending(false);}
   }
+  private Entry searchAnchor;
+  private long searchWaitUntil;
   void route(Page p,int next){
-    if(next==goal){goal=0;navPending(false);return;}
-    if(steps>8 || SystemClock.uptimeMillis()>goalDeadline){goal=0;d.b.toast("请从飞牛原页继续");nativePage();return;}
-    if(next==0)return;
-    steps++;
+    if(next==goal){goal=0;searchAnchor=null;navPending(false);return;}
+    long now=SystemClock.uptimeMillis();
+    if(steps>8 || now>=goalDeadline){goal=0;d.b.toast("请从飞牛原页继续");nativePage();return;}
+    if(next==0){searchAnchor=null;return;}
     if(!p.tabs()){
-      if(next==0)return;
-      pop();return;
+      searchAnchor=null;steps++;pop();return;
     }
     if(goal==SEARCH){
-      Entry e=p.action("搜索");
-      if(e==null)e=p.glass();
-      if(e!=null){move(e,next);return;}
-      if(d.originalWide() && p.library()){
-        goal=0;navPending(false);d.b.cancelVoice();d.b.toast("请在飞牛页面打开搜索后重试");return;
+      // At startup the bottom tabs and song rows can precede the toolbar.
+      // Never treat an incomplete toolbar as a request to reselect the library.
+      if(p.editors!=0 || p.has("对话框") || p.has("退出登录")){searchAnchor=null;return;}
+      Entry e=searchButton(p);
+      if(e!=null){
+        // Only the fresh entry is actionable. A moving icon must settle first.
+        if(!sameSearchButton(e)){
+          searchAnchor=e;after=now+48;return;
+        }
+        searchAnchor=null;steps++;move(e,next,p);return;
       }
+      searchAnchor=null;
+      if(searchWaitUntil==0)searchWaitUntil=now+700;
+      if(now<searchWaitUntil)return;
+      if(next==LIB){
+        if(d.originalWide()){
+          goal=0;navPending(false);d.b.cancelVoice();d.b.toast("请在飞牛页面打开搜索后重试");
+        }
+        return;
+      }
+      if(p.action("媒体库")==null)return;
     }
+    steps++;
     if(goal==SETS && p.library()){move(p.action("歌单"),next);return;}
     move(p.action(goal==HOME?"首页":"媒体库"),next);
   }
@@ -570,13 +638,13 @@ final class Cockpit extends FrameLayout {
       // The playlist tab passes through the library. If the first rendered
       // frame arrives late, keep the original destination until its deadline.
       boolean viaLibrary=goal==SETS && leaving!=LIB && now<goalDeadline && (next==LIB || next==leaving || next==0);
-      if(now>=routeDeadline && !viaLibrary){
-        // The search editor can arrive after the keyboard. Do not abandon an active
-        // request or tap a second time while Flutter is still replacing the old page.
-        boolean awaitingSearch=goal==SEARCH && d.b.searching();
-        if(awaitingSearch && (next==0 || next==leaving) && now<goalDeadline)return;
+      // Manual searches have no voice request. Keep both kinds of search alive
+      // until the same goal deadline, without tapping the old page a second time.
+      boolean awaitingSearch=goal==SEARCH && (next==SEARCH || now<goalDeadline);
+      if(now>=routeDeadline && !viaLibrary && !awaitingSearch){
+        boolean voiceSearch=goal==SEARCH && d.b.searching();
         goal=leaving=0;fingerprint="";discardPreview();navPending(false);
-        if(next==0){if(awaitingSearch)fallback();else nativePage();return;}
+        if(next==0){if(voiceSearch)fallback();else nativePage();return;}
       }else{
         if(next==0 || next==leaving){candidate=0;return;}
         // Only an intermediate hop needs confirmation before another host action.
@@ -597,8 +665,10 @@ final class Cockpit extends FrameLayout {
     }
     unknownSince=0;
     String key;
+    ArrayList<Entry> results=null;
     if(next==SEARCH && !searchState.term.isEmpty()){
-      SearchState.Frame frame=searchFrame(p);
+      results=new ArrayList<>();
+      SearchState.Frame frame=searchFrame(p,results);
       boolean matches=surface.hasQuery(p,searchState.term);
       SearchState.Status before=searchState.status;
       searchState.observe(matches,frame,now);
@@ -619,6 +689,7 @@ final class Cockpit extends FrameLayout {
       if(next==DETAIL && "专辑".equals(searchCategory()))key+="/"+d.b.title;
     }
     if(key.equals(fingerprint)&&active){
+      if(results!=null && searchState.status==SearchState.Status.RESULTS)refreshRowBounds(results,now);
       // Flutter may finish its route animation or decode images without a
       // semantics change. Recheck missing sleeves using the settled bounds.
       if(covers==null && coverRechecks>0 && now>=nextCoverCheck && isShown() && coverPage(p)){
@@ -627,13 +698,17 @@ final class Cockpit extends FrameLayout {
         // succeeds. Check once after it settles, then retry only missing artwork.
         if(mode==DETAIL && detailSlot!=null && !detail.isEmpty() && (detailArt==null || coverRechecks==3))
           requestDetailCover(p,p.named(detail));
+        boolean missing=false;
         for(Map.Entry<TextView,Entry> row:(categoryArt.isEmpty()?displayed:categoryArt).entrySet()){
           FrameLayout slot=artSlots.get(row.getKey());Entry old=row.getValue();
-          if(slot==null || !slot.isShown() || !(slot.getTag() instanceof String) || liveCover.getParent()==slot)continue;
+          if(slot==null || !(slot.getTag() instanceof String))continue;
+          missing=true;
+          if(!slot.isShown() || liveCover.getParent()==slot)continue;
           for(Entry item:p.items)if(item.id==old.id && item.label.equals(old.label) && item.tap() && !item.edit){
             cover(item,slot);break;
           }
         }
+        if(mode==SEARCH && !missing)coverRechecks=0;
       }
       return;
     }
@@ -649,7 +724,16 @@ final class Cockpit extends FrameLayout {
     if(mode!=SEARCH && mode!=DETAIL && mode!=TRACKS && (!searchState.term.isEmpty() || query.length()>0)){resetSearch();query.setText("");}
     if(mode==SEARCH && changed && searchState.term.isEmpty())submitted="";
     if(mode==HOME||mode==LIB||mode==SETS)cached[mode]=p;
-    drawPage(p);show();playState();
+    // The row snapshot is valid for this sync only. Keep an attached, unchanged
+    // search bar and tab strip in place, including their scroll and focus state.
+    if(!changed && results!=null && !d.originalWide() && !searchState.category.isEmpty()
+        && !searchState.tabs.isEmpty() && tabStrip!=null && tabStrip.isShown()
+        && tabStrip.getParent() instanceof LinearLayout && tabLayout.equals(searchTabLayout())){
+      LinearLayout column=clearSearchResults();
+      updateTabSelection();
+      bindResults(p,column,results);
+    }else drawPage(p,results);
+    show();playState();
     if((!artSlots.isEmpty() || (detailSlot!=null && detailArt==null)) && Build.VERSION.SDK_INT>=26){
       coverRechecks=(mode==SEARCH || mode==DETAIL)?4:2;nextCoverCheck=now+850;
     }
@@ -665,7 +749,8 @@ final class Cockpit extends FrameLayout {
       item.setBackground(on?d.glass.surface(21,true):d.ripple(0,21));
     }
   }
-  void drawPage(Page p){
+  void drawPage(Page p){drawPage(p,null);}
+  private void drawPage(Page p,ArrayList<Entry> capturedRows){
     // EVA uses the host semantics even in stock landscape. The driver grid is
     // hidden and may not have been measured yet. Don't build or crop it here.
     if(d.originalWide())return;
@@ -678,7 +763,7 @@ final class Cockpit extends FrameLayout {
         post(()->focusSearch());postDelayed(()->focusSearch(),320);postDelayed(()->focusSearch(),850);
       }
       font(query,20);for(int i=1;i<searchBar.getChildCount();i++){TextView btn=(TextView)searchBar.getChildAt(i);font(btn,17);btn.setLayoutParams(box(i==1?74:106,52));}
-      results(p);return;
+      results(p,capturedRows!=null?capturedRows:searchRows(p));return;
     }
     header.removeAllViews();
     if(mode>=DETAIL)header.addView(action("‹  返回",v->back(),false),box(96,52));
@@ -693,11 +778,13 @@ final class Cockpit extends FrameLayout {
     }
     if(mode==HOME||mode==LIB){header.addView(action("搜索歌曲、歌手、歌单",v->go(SEARCH),false),box(254,52));}
     else header.addView(action("更多操作",v->more(),false),box(118,50));
-    if(mode==HOME)home(p);else if(mode==LIB)library(p);else if(mode==SETS)sets(p);else results(p);
+    if(mode==HOME)home(p);else if(mode==LIB)library(p);else if(mode==SETS)sets(p);else results(p,tracks(p));
     invalidate();
   }
   void focusSearch(){
-    if((preview==0?mode:preview)!=SEARCH || !isShown() || !searchState.term.isEmpty() || !submitted.isEmpty() || !queuedQuery.isEmpty() || query.hasFocus() || d.b.searching())return;
+    // Do not resize the Flutter viewport with the IME while its toolbar is
+    // being matched. The preview still accepts manual focus and early input.
+    if(preview!=0 || mode!=SEARCH || goal!=0 || !isShown() || !searchState.term.isEmpty() || !submitted.isEmpty() || !queuedQuery.isEmpty() || query.hasFocus() || d.b.searching())return;
     query.requestFocus();keyboard(true);
   }
   private Runnable dismissInput;
@@ -944,22 +1031,65 @@ final class Cockpit extends FrameLayout {
     for(Entry e:p.items)if(searchRow(p,e))rows.add(e);
     return rows;
   }
-  SearchState.Frame searchFrame(Page p){
+  SearchState.Frame searchFrame(Page p){return searchFrame(p,null);}
+  private SearchState.Frame searchFrame(Page p,ArrayList<Entry> rows){
     SearchState.Frame frame=new SearchState.Frame();
+    int tabHeight=d.flutterPx(52),bodyHeight=d.flutterPx(150);
     for(Entry e:p.items){
       if(e.edit)continue;
-      if(searchTab(e))frame.tab(e.label,e.selected);
+      if(e.tap() && e.rect.height()<=tabHeight)frame.tab(e.label,e.selected);
       // The host puts progress, failure and no-match labels on the tappable body.
-      if(!e.tap() || e.rect.height()>d.flutterPx(150))frame.label(e.id,e.label);
+      if(!e.tap() || e.rect.height()>bodyHeight)frame.label(e.id,e.label);
+      if(searchRow(p,e)){
+        frame.rows.add(e.id+"/"+e.label);
+        if(rows!=null)rows.add(e);
+      }
     }
-    for(Entry row:searchRows(p))frame.rows.add(row.id+"/"+row.label);
     return frame;
+  }
+  // A Flutter animation can move rows without changing the result fingerprint.
+  // Refresh the native click binding, never the snapshot captured by a pending tap.
+  private void refreshRowBounds(List<Entry> rows,long now){
+    Map<TextView,Entry> bindings=categoryArt.isEmpty()?displayed:categoryArt;
+    for(Map.Entry<TextView,Entry> binding:bindings.entrySet()){
+      Entry old=binding.getValue();
+      for(Entry fresh:rows)if(fresh.id==old.id){
+        if(fresh.label.equals(old.label) && !fresh.rect.equals(old.rect)){
+          binding.setValue(fresh);
+          FrameLayout slot=artSlots.get(binding.getKey());
+          if(slot!=null && slot.getTag() instanceof String){
+            coverRechecks=Math.max(1,coverRechecks);nextCoverCheck=now;
+          }
+        }
+        break;
+      }
+    }
+  }
+  private LinearLayout clearSearchResults(){
+    LinearLayout col=(LinearLayout)tabStrip.getParent();
+    int start=col.indexOfChild(tabStrip)+1;
+    clearGrid();
+    if(start<col.getChildCount())col.removeViews(start,col.getChildCount()-start);
+    return col;
   }
   void chooseCategory(String name){
     if(mode!=SEARCH || preview!=0 || manual || goal!=0 || leaving!=0 || !searchState.tabs.containsKey(name)
         || name.equals(searchState.target()) || !coverPage(current))return;
     d.b.cancelVoice();d.b.cancelStart();searchState.queue(name);
-    updateTabSelection();fingerprint="";schedule(0);
+    updateTabSelection();fingerprint="";
+    // Start the host transition before rendering another frame of the old grid.
+    // While a tab is in flight, sync coalesces any further taps to the last one.
+    if(searchState.status==SearchState.Status.RESULTS && !name.equals(searchState.category) && isShown() && d.host.hasWindowFocus()){
+      Page fresh=null;
+      try{fresh=surface.snapshot();}catch(ReflectiveOperationException | RuntimeException unavailable){/* Recheck in sync. */}
+      if(fresh!=null && identify(fresh)==SEARCH && coverPage(fresh)){
+        SearchState.Frame frame=searchFrame(fresh);
+        long now=SystemClock.uptimeMillis();
+        if((frame.selected.isEmpty() || frame.selected.equals(searchState.category)) && !frame.rows.isEmpty()
+            && !searchState.ready(frame,now).isEmpty() && switchCategory(fresh,frame,now))return;
+      }
+    }
+    schedule(0);
   }
   boolean switchCategory(Page p,SearchState.Frame frame,long now){
     if(mode!=SEARCH || preview!=0 || manual || goal!=0 || leaving!=0 || !coverPage(p))return false;
@@ -972,10 +1102,7 @@ final class Cockpit extends FrameLayout {
       // Leave the header and tabs attached during a host switch. Only the results
       // become unavailable. Never allow a tap on the preceding category's rows.
       if(tabStrip!=null && tabStrip.isShown() && tabStrip.getParent() instanceof LinearLayout){
-        LinearLayout col=(LinearLayout)tabStrip.getParent();
-        int start=col.indexOfChild(tabStrip)+1;
-        clearGrid();
-        if(start<col.getChildCount())col.removeViews(start,col.getChildCount()-start);
+        LinearLayout col=clearSearchResults();
         TextView wait=text(SearchState.Status.LOADING.message,21,DIM);wait.setGravity(Gravity.CENTER);
         col.addView(wait,new LinearLayout.LayoutParams(-1,0,1));
       }else drawPage(p);
@@ -1056,11 +1183,13 @@ final class Cockpit extends FrameLayout {
   final ArrayList<Set<String>> historyPages=new ArrayList<>();
   int historyIndex;
   void clearHistory(){historyPages.clear();historyIndex=0;}
+  private static final java.util.regex.Pattern HISTORY_TIME=java.util.regex.Pattern.compile(
+      "(刚刚|[0-9]+\\s*(分钟|小时|天|秒)前|今天|昨天|前天|[0-9]{4}[-./年][0-9]{1,2}[-./月][0-9]{1,2}日?)(\\s+.*)?|[0-9]{1,2}:[0-9]{2}(:[0-9]{2})?");
   static String songKey(Entry e){
     String[] parts=e.label.split("\n");StringBuilder key=new StringBuilder(parts[0].trim());
     for(int i=1;i<parts.length;i++){
       String part=parts[i].trim();
-      if(part.matches("(刚刚|[0-9]+\\s*(分钟|小时|天|秒)前|今天|昨天|前天|[0-9]{4}[-./年][0-9]{1,2}[-./月][0-9]{1,2}日?)(\\s+.*)?|[0-9]{1,2}:[0-9]{2}(:[0-9]{2})?"))continue;
+      if(HISTORY_TIME.matcher(part).matches())continue;
       key.append('\n').append(part);
     }
     return key.toString();
@@ -1179,8 +1308,9 @@ final class Cockpit extends FrameLayout {
   private android.widget.HorizontalScrollView tabStrip;
   private String tabLayout="";
   private final Map<String,TextView> tabButtons=new LinkedHashMap<>();
+  private String searchTabLayout(){return unit+"/"+d.fontPercent+"/"+searchState.tabs;}
   private void addSearchTabs(LinearLayout col){
-    String layout=unit+"/"+d.fontPercent+"/"+searchState.tabs;
+    String layout=searchTabLayout();
     if(!layout.equals(tabLayout)){
       tabLayout=layout;tabButtons.clear();
       tabStrip=new android.widget.HorizontalScrollView(getContext());
@@ -1215,12 +1345,17 @@ final class Cockpit extends FrameLayout {
     copyCover(title,detailSlot,(p.width-side)/2,title.rect.top-d.flutterPx(18)-side,side,400);
   }
   private void bindAlbumCover(FrameLayout slot,Bitmap art){
+    View first=slot.getChildAt(0);
+    if(first instanceof ImageView && first!=liveCover){
+      if(slot.getTag()!=art){((ImageView)first).setImageBitmap(art);slot.setTag(art);}
+      return;
+    }
     slot.removeAllViews();
     ImageView cover=new ImageView(getContext());cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
     cover.setImageBitmap(art);slot.setTag(art);slot.addView(cover,d.fill());
   }
-  void results(Page p){
-    ArrayList<Entry> rows=mode==SEARCH?searchRows(p):tracks(p);LinearLayout row=d.row();content.addView(row,d.fill());
+  private void results(Page p,ArrayList<Entry> rows){
+    LinearLayout row=d.row();content.addView(row,d.fill());
     if(mode==DETAIL){
       if(firstLabel.isEmpty() && !rows.isEmpty() && p.collectionAction("播放")!=null)firstLabel=rows.get(0).label;
       Entry albumName=null;
@@ -1267,8 +1402,11 @@ final class Cockpit extends FrameLayout {
     if(history && !rows.isEmpty()){rows=recent(rows,true);repeated=rows.isEmpty();}
     LinearLayout col=d.col();row.addView(col,d.weight());
     if(repeated){col.addView(text("本页歌曲已在前面显示",19,DIM),line(56));grid(col,rows,1,false,p.scroll);return;}
-    if(mode==SEARCH && searchState.status!=SearchState.Status.RESULTS)rows.clear();
     if(mode==SEARCH && !searchState.category.isEmpty() && !searchState.tabs.isEmpty())addSearchTabs(col);
+    bindResults(p,col,rows);
+  }
+  private void bindResults(Page p,LinearLayout col,ArrayList<Entry> rows){
+    if(mode==SEARCH && searchState.status!=SearchState.Status.RESULTS)rows.clear();
     if(rows.isEmpty()){
       String message=mode==SEARCH?searchState.status.message:"暂无可显示的歌曲";
       if(mode!=SEARCH)for(Entry e:p.items)if(e.label.contains("未找到")||e.label.contains("无结果")||e.label.contains("暂无")||e.label.contains("没有找到"))message=e.label;
@@ -1300,7 +1438,7 @@ final class Cockpit extends FrameLayout {
       }
       Entry e=rows.get(i);LinearLayout cell=albums?d.col():d.row();cell.setGravity(albums?Gravity.CENTER:Gravity.CENTER_VERTICAL);cell.setBackground(d.ripple(0,12));cell.setFocusable(true);d.glass.press(cell);
       boolean category=mode==SEARCH && !"单曲".equals(searchCategory());
-      cell.setPadding(u(5),u(6),u(12),u(6));boolean set=albums||category||e.sub().matches("\\d+\\s*首.*");
+      cell.setPadding(u(5),u(6),u(12),u(6));boolean set=albums||category||TRACK_COUNT.matcher(e.sub()).matches();
       int edge=albums?Math.min(ww/columns-u(26),u(244)):mode==SEARCH?Math.min(u(76),height-u(21)):u(56);
       // Album tracks expose a track number (or dash) followed by the song name.
       // Keep the original label for the host action and never crop the number as artwork.
@@ -1323,7 +1461,15 @@ final class Cockpit extends FrameLayout {
       }
       name.setTypeface(Typeface.DEFAULT_BOLD);
       meta.addView(name,wrap());meta.addView(text(subtitle,15,DIM),wrap());
-      cell.setOnClickListener(v->{if(set)requested=e.title();tap(e);});row.addView(cell,d.weight());
+      if(mode==SEARCH && artSlots.containsKey(name)){
+        int request=searchState.request();
+        cell.setOnClickListener(v->{
+          if(mode!=SEARCH || !searchState.current(request) || !v.isShown())return;
+          Entry bound=(category?categoryArt:displayed).get(name);
+          if(bound!=null && bound.id==e.id && bound.label.equals(e.label))tap(bound);
+        });
+      }else cell.setOnClickListener(v->{if(set)requested=e.title();tap(e);});
+      row.addView(cell,d.weight());
     }
     if(row!=null)while(row.getChildCount()<columns)row.addView(new View(getContext()),d.weight());
     if(pagerVisible){
@@ -1385,10 +1531,11 @@ final class Cockpit extends FrameLayout {
   }
   boolean searchRow(Page p,Entry e){
     if(e.edit || !e.tap() || (e.actions&12)!=0 || e.rect.width()<p.width*.85f || e.title().isEmpty()
-        || e.rect.height()<d.flutterPx(56) || e.rect.height()>d.flutterPx(92) || !p.search() || p.editor==null)return false;
+        || e.rect.height()<d.flutterPx(56) || e.rect.height()>d.flutterPx(92) || p.editor==null)return false;
     // Validate the host header once for all rows and crop checks in this frame.
     if(p.searchTop<0){
       p.searchTop=Integer.MAX_VALUE;
+      if(!p.search())return false;
       for(Entry tab:p.items)if(tab.rect.top>=p.editor.rect.bottom-1 && tab.rect.bottom<=p.editor.rect.bottom+d.flutterPx(96) && searchTab(tab)){
         p.searchTop=tab.rect.bottom;break;
       }
@@ -1477,8 +1624,9 @@ final class Cockpit extends FrameLayout {
     return false;
   }
   boolean validCrop(Page page,Entry e,Rect crop){
-    if(e.edit || !clearCrop(page,e,crop))return false;
-    for(Entry item:page.items)if(!item.edit && item.id==e.id && item.label.equals(e.label) && item.rect.equals(e.rect))return true;
+    if(e.edit)return false;
+    for(Entry item:page.items)if(item.id==e.id)
+      return !item.edit && item.label.equals(e.label) && item.rect.equals(e.rect) && clearCrop(page,item,crop);
     return false;
   }
   CoverBatch covers;
@@ -1490,8 +1638,9 @@ final class Cockpit extends FrameLayout {
     // A valid crop can still contain a blending placeholder. Only retain it
     // across pages when a later frame of the same host row agrees pixel for pixel.
     boolean settled(Bitmap bmp){
-      if(previous!=null && previous.sameAs(bmp))return true;
-      previous=bmp;return false;
+      // An exact match inherits the earlier crop's validation. Avoid reading
+      // 10,000 pixels or rescaling the same album again on the UI thread.
+      return previous!=null && previous.sameAs(bmp);
     }
     boolean visible(){
       slots.removeIf(slot->!slot.isShown() || (size==100 && (!artSlots.containsValue(slot) || slot.getTag() instanceof Bitmap)));
@@ -1501,9 +1650,12 @@ final class Cockpit extends FrameLayout {
       Bitmap bmp=result;result=null;
       if(bmp==null)return false;
       if(size==100){
-        if(!isTrackCrop(bmp))return false;
-        String id=imageKey(entry);
         boolean confirmed=settled(bmp),bound=false;
+        if(!confirmed){
+          if(!isTrackCrop(bmp)){previous=null;return false;}
+          previous=bmp;
+        }
+        String id=imageKey(entry);
         for(FrameLayout slot:slots){
           if(!id.isEmpty() && !id.equals(slot.getTag()))continue;
           // Preview immediately, without another fade. Leave the identity tag
@@ -1533,8 +1685,9 @@ final class Cockpit extends FrameLayout {
         for(FrameLayout slot:slots){
           if(slot==detailSlot && mode==DETAIL){
             if(detailArt!=null && detailArt.sameAs(bmp))return true;
-            if(!isTrackCrop(Bitmap.createScaledBitmap(bmp,100,100,true)))return false;
             if(!settled(bmp)){
+              if(!isTrackCrop(Bitmap.createScaledBitmap(bmp,100,100,true))){previous=null;return false;}
+              previous=bmp;
               if(detailArt==null)showArtwork(slot,bmp,false);
               return false;
             }
@@ -1591,7 +1744,9 @@ final class Cockpit extends FrameLayout {
               if(top>=0 && top+100<=column.getHeight())job.result=Bitmap.createBitmap(column,0,top,100,100);
             }
           }else columnFailed=true;
-          --inFlight;frames.postFrameCallback(this);
+          // PixelCopy calls back asynchronously on the UI handler. Revalidate
+          // the live surface and publish now, before the next traversal.
+          --inFlight;advance();
         },d.b.main);
         queue.removeAll(group);pending.addAll(group);++inFlight;
       }catch(RuntimeException unavailable){/* Individual requests below remain available. */}
@@ -1604,11 +1759,12 @@ final class Cockpit extends FrameLayout {
         PixelCopy.request(source,new Rect(job.crop),bmp,code->{
           if(!valid()){cancel();return;}
           if(code==PixelCopy.SUCCESS)job.result=bmp;
-          if(--inFlight==0)frames.postFrameCallback(this);
+          if(--inFlight==0)advance();
         },d.b.main);
       }catch(RuntimeException unavailable){inFlight--;}
     }
-    public void doFrame(long time){
+    public void doFrame(long time){advance();}
+    private void advance(){
       if(!valid()){cancel();return;}
       try{
         SurfaceView s=findSurface(d.flutter);
@@ -1618,8 +1774,12 @@ final class Cockpit extends FrameLayout {
         source=s;buffer=target;width=s.getWidth();height=s.getHeight();
         Page page=surface.snapshot();
         if(!coverPage(page) || identify(page)!=pageMode){cancel();return;}
+        if(pageMode==SEARCH){
+          for(Entry tab:page.items)if(tab.selected && searchTab(tab) && !searchCategory().equals(SearchState.category(tab.label))){cancel();return;}
+        }
         for(CoverJob job:pending){
-          if(job.visible() && validCrop(page,job.entry,job.crop) && !job.publish() && round<3)retry.add(job);
+          if(job.visible() && validCrop(page,job.entry,job.crop) && !job.publish()
+              && round<(pageMode==SEARCH?4:3))retry.add(job);
         }
         pending.clear();
         requestColumn(page);
@@ -1633,7 +1793,14 @@ final class Cockpit extends FrameLayout {
         if(!pending.isEmpty())frames.postFrameCallback(this);
         else if(!retry.isEmpty()){
           ++round;queue.addAll(retry);retry.clear();
-          frames.postFrameCallbackDelayed(this,round==1?320:round==2?550:950);
+          int delay=round==1?320:round==2?550:950;
+          if(pageMode==SEARCH){
+            // Retry a blank host tile sooner. Keep at least 320 ms between
+            // two accepted crops so a fading placeholder cannot enter the cache.
+            delay=round==1?120:round==2?240:round==3?400:700;
+            for(CoverJob job:queue)if(job.previous!=null){delay=Math.max(320,delay);break;}
+          }
+          frames.postFrameCallbackDelayed(this,delay);
         }else cancel();
       }catch(ReflectiveOperationException|RuntimeException unavailable){cancel();}
     }
@@ -1643,7 +1810,13 @@ final class Cockpit extends FrameLayout {
     Rect area=new Rect(x,y,x+edge,y+edge);
     if(resolution==100 && !e.rect.contains(area))return;
     if(covers!=null && !covers.valid())covers.cancel();
-    if(covers==null){covers=new CoverBatch();covers.frames.postFrameCallbackDelayed(covers,mode==SEARCH?64:130);}
+    if(covers==null){
+      covers=new CoverBatch();
+      // Prioritize the first song results. Avoid reading a transient category
+      // while the driver is still moving through tabs or the host is sliding.
+      if(mode==SEARCH && "单曲".equals(searchCategory()))covers.frames.postFrameCallback(covers);
+      else covers.frames.postFrameCallbackDelayed(covers,mode==SEARCH?140:130);
+    }
     for(CoverJob job:covers.queue){
       if(job.entry.id==e.id && job.size==resolution && job.crop.equals(area) && job.entry.label.equals(e.label) && job.entry.rect.equals(e.rect)){
         if(!job.slots.contains(slot))job.slots.add(slot);

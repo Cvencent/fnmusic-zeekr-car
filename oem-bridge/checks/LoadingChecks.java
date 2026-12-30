@@ -24,10 +24,23 @@ final class LoadingChecks {
       t.expect("voice pause",()->b.state.getState()==STATE_PAUSED && t.center.answer.contains("暂停"));
       int calls=t.playCalls,requests=t.center.requests;
       if(code!=STATE_PAUSED)state(t,code);
+      long sent=android.os.SystemClock.elapsedRealtime();
       t.center.speak(0x4000001,new org.json.JSONObject());
       // Ensure the main thread consumes Play while the late buffer is visible.
       main(t,()->{});
-      if(code!=STATE_PAUSED){
+      if(code==STATE_BUFFERING){
+        // Publish the simulated decoder transition from the instrumentation
+        // thread. A long UI frame must not also delay the simulated decoder.
+        long start=android.os.SystemClock.elapsedRealtime();
+        android.os.SystemClock.sleep(1650);
+        long now=android.os.SystemClock.elapsedRealtime();
+        t.result.append("buffer held ms="+(now-start)+" since command ms="+(now-sent)+"\n");
+        check(now-start>=1650 && now-sent<3000,"buffer transition outside resume window");
+        check(t.center.answer.isEmpty() && t.center.requests==requests && t.playCalls==calls,
+            "buffer claimed source or rejected early");
+        t.session.setPlaybackState(new PlaybackStateCompat.Builder().setActions(ACTION_PLAY|ACTION_PAUSE)
+            .setState(STATE_PAUSED,42000,0).build());
+      }else if(code!=STATE_PAUSED){
         check(t.playCalls==calls,"play dispatched inside buffer");
         state(t,STATE_PAUSED);
       }
@@ -36,6 +49,20 @@ final class LoadingChecks {
       main(t,()->check(b.playing() && t.center.answer.contains("正在播放") && t.playCalls==calls+1
           && t.center.requests==requests+1,"explicit resume lost or duplicated"));
     }
+    // Keep the buffer active until rejection. A late PAUSED must never start audio.
+    main(t,b::pausePlayback);t.expect("pause before expiry",()->b.state.getState()==STATE_PAUSED);
+    state(t,STATE_BUFFERING);
+    int expiredCalls=t.playCalls,expiredRequests=t.center.requests;
+    long sent=android.os.SystemClock.elapsedRealtime();
+    t.center.speak(0x4000001,new org.json.JSONObject());
+    t.expect("resume expired",()->!t.center.answer.isEmpty());
+    long waited=android.os.SystemClock.elapsedRealtime()-sent;
+    check(waited>=3000 && t.center.answer.contains("等待播放状态确认"),"wrong expiry response");
+    state(t,STATE_PAUSED);
+    android.os.SystemClock.sleep(350);
+    main(t,()->check(!b.playing() && t.playCalls==expiredCalls && t.center.requests==expiredRequests,
+        "late pause revived expired resume"));
+    t.result.append("expired after ms="+waited+" late pause: play calls=0 source requests=0\n");
     // A newer Pause must cancel any deferred resume.
     main(t,b::pausePlayback);t.expect("pause for cancellation",()->b.state.getState()==STATE_PAUSED);
     state(t,STATE_BUFFERING);int calls=t.playCalls,requests=t.center.requests;

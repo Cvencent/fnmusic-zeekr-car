@@ -583,19 +583,22 @@ public final class OemBridge {
     int serial=playSerial;
     String track=id;
     MediaControllerCompat.TransportControls target=controls;
-    long until=SystemClock.elapsedRealtime()+1500;
+    long checkAt=SystemClock.elapsedRealtime()+1500,deadline=checkAt+1500;
     main.postDelayed(new Runnable(){
+      boolean sampled;
+      private boolean current(){return serial==playSerial && target==controls && track.equals(id);}
       public void run(){
-        if(serial!=playSerial || target!=controls || !track.equals(id)){
-          rejected.accept("播放请求已取消");return;
-        }
-        // A delayed main-thread tick can run after the PAUSED callback. Apply the
-        // wait limit only to an unresolved buffer, and never revive an old request.
+        if(!current()){rejected.accept("播放请求已取消");return;}
+        // A queued PAUSED notification may be behind a long frame. Read the
+        // live session once, then allow its callback the remaining grace period.
         long now=SystemClock.elapsedRealtime();
-        if(now>=until+1500 || (now>=until && buffering(playbackCode()))){
-          rejected.accept("飞牛仍在等待播放状态确认");return;
+        if(!sampled && now>=checkAt && now<deadline && buffering(playbackCode())){
+          sampled=true;refreshSession();
+          if(!current()){rejected.accept("播放请求已取消");return;}
+          now=SystemClock.elapsedRealtime();
         }
-        if(buffering(playbackCode())){main.postDelayed(this,80);return;}
+        if(now>=deadline){rejected.accept("飞牛仍在等待播放状态确认");return;}
+        if(buffering(playbackCode())){main.postDelayed(this,Math.min(80,deadline-now));return;}
         if(playbackCode()!=STATE_PAUSED && !playing()){rejected.accept("当前播放状态已变化");return;}
         resume.run();
       }

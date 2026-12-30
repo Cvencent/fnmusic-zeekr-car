@@ -311,7 +311,10 @@ public final class DriveChecks extends Instrumentation {
     try{
       MusicSurface.Page p=c.surface.snapshot();
       if(!p.search() || !c.surface.hasQuery(p,"Drive"))return false;
-      for(MusicSurface.Entry row:c.searchRows(p))if(title.equals(row.title()))return c.searchItemReady(row,c.searchState.request());
+      // Verify the binding used by the actual click, not a freshly discovered row.
+      View label=lookup(c,title);
+      MusicSurface.Entry bound=("单曲".equals(category)?c.displayed:c.categoryArt).get(label);
+      return bound!=null && title.equals(bound.title()) && c.searchItemReady(bound,c.searchState.request());
     }catch(ReflectiveOperationException ignored){}
     return false;
   }
@@ -494,6 +497,18 @@ public final class DriveChecks extends Instrumentation {
       String tab=item[0],name=item[1],content=item[2];
       if(!item[3].equals("album"))click(tab);
       expect("official search selected "+tab,()->driveResult(c,tab,name));
+      if(item[3].equals("album")){
+        // Reproduce a native row captured in transit without changing the host tree.
+        runOnMainSync(()->{
+          android.widget.TextView label=(android.widget.TextView)lookup(c,name);
+          MusicSurface.Entry old=c.categoryArt.get(label);
+          Rect shifted=new Rect(old.rect);shifted.offset(0,9);
+          MusicSurface.Entry stale=new MusicSurface.Entry(old.id,old.actions,old.label,shifted,false);
+          if(c.searchItemReady(stale,c.searchState.request()))throw new AssertionError("stale row accepted");
+          c.categoryArt.put(label,stale);c.schedule(0);
+        });
+        expect("settled bounds restore album click",()->driveResult(c,tab,name));
+      }
       click(name);
       try{
         expect("cockpit detail with artwork "+name+" contains "+content,()->detailReady(c,name,content));
@@ -632,6 +647,52 @@ public final class DriveChecks extends Instrumentation {
       runOnMainSync(()->d.toggle());click("暮色公路");
       expect("new track replaces timeline",()->b.playing() && center.lyric.contains("测试字幕 A58") && !center.lyric.contains("测试字幕 B"));return;
     }
+    if(extraFixture.equals("search-entry")){
+      // The bottom navigation and title can be ready a frame before the icon.
+      // Feed just that incomplete snapshot, then let the real Flutter tree take over.
+      runOnMainSync(()->{
+        MusicSurface.Page first=new MusicSurface.Page();
+        for(String name:new String[]{"飞牛音乐","首页","媒体库","设置"})
+          first.items.add(new MusicSurface.Entry(-1,0,name,new Rect(),false));
+        MusicSurface.Page actual=c.current;
+        try{
+          c.current=first;
+          if(c.mode!=Cockpit.HOME || !c.nav[2].performClick())throw new AssertionError("home search click");
+          for(int i=0;i<10;i++)c.route(first,c.identify(first));
+        }finally{c.current=actual;}
+        if(c.goal!=Cockpit.SEARCH || c.steps!=0 || c.leaving!=0 || c.preview!=Cockpit.SEARCH)
+          throw new AssertionError("missing icon lost search or sent a tap");
+        // Simulate a delayed frame after dispatch, without sleeping or injecting
+        // another click. Restore the initial state before the real navigation.
+        long deadline=c.routeDeadline;
+        try{
+          c.leaving=Cockpit.HOME;c.routeDeadline=SystemClock.uptimeMillis()-1;
+          c.sync();
+          if(c.goal!=Cockpit.SEARCH || c.leaving!=Cockpit.HOME || c.preview!=Cockpit.SEARCH || c.steps!=0)
+            throw new AssertionError("manual search lost before goal deadline");
+        }catch(ReflectiveOperationException bad){throw new AssertionError(bad);}
+        finally{c.leaving=0;c.routeDeadline=deadline;}
+      });
+      expect("one tap survives incomplete toolbar",()->c.mode==Cockpit.SEARCH && c.current.search() && c.goal==0
+          && c.leaving==0 && c.steps==1 && c.query.hasFocus() && c.isShown());
+      if(b.playing() || center.requests!=before)throw new AssertionError("search claimed playback");
+      click("曲库");expect("return to library after early search",()->c.mode==Cockpit.LIB && c.goal==0 && c.leaving==0);
+      expect("library toolbar stable",()->{
+        try{
+          MusicSurface.Page p=c.surface.snapshot();
+          MusicSurface.Entry old=c.current.glass(),fresh=p.glass();
+          if(old==null)old=c.current.action("搜索");
+          if(fresh==null)fresh=p.action("搜索");
+          return p.library() && old!=null && fresh!=null && old.id==fresh.id && old.rect.equals(fresh.rect) && old.label.equals(fresh.label);
+        }catch(ReflectiveOperationException unavailable){return false;}
+      });
+      runOnMainSync(()->{
+        if(!c.nav[2].performClick() || c.steps!=1 || c.leaving!=Cockpit.LIB || c.goal!=Cockpit.SEARCH)
+          throw new AssertionError("ready search deferred until after drawing");
+      });
+      expect("library search ready",()->c.mode==Cockpit.SEARCH && c.current.search() && c.goal==0 && c.query.hasFocus());
+      return;
+    }
     if(extraFixture.equals("search-detail")){searchDetail(c,before);return;}
     if(extraFixture.equals("artist-play") || extraFixture.equals("artist-albums")){
       click("搜索");expect("search ready",()->c.mode==Cockpit.SEARCH && c.goal==0 && c.query.hasFocus());
@@ -652,17 +713,38 @@ public final class DriveChecks extends Instrumentation {
     }
     if(extraFixture.equals("search-state")){
       click("搜索");expect("search ready, no voice button",()->c.mode==Cockpit.SEARCH && c.goal==0 && c.query.hasFocus() && lookup(c,"语音点歌")==null);
-      runOnMainSync(()->{c.query.setText("Drive");c.submit();});
-      expect("loading",()->lookup(c,"正在搜索…")!=null);
-      boolean[] flash={false};
-      expect("four totals from official search",()->{
-        if(lookup(c,"暂无匹配结果，试试其他关键词")!=null)flash[0]=true;
-        return lookup(c,"单曲 16")!=null && lookup(c,"专辑 4")!=null && lookup(c,"歌手 4")!=null && lookup(c,"歌单 4")!=null && lookup(c,"海岸线")!=null;
-      });
-      if(flash[0])throw new AssertionError("early empty state");
       Bitmap ref;try(java.io.InputStream stream=b.ctx.getAssets().open("zeekr-road.png")){BitmapFactory.Options opt=new BitmapFactory.Options();opt.inSampleSize=4;ref=BitmapFactory.decodeStream(stream,null,opt);}
+      String[] visibleTitles={"暮色公路","海岸线","沿海日记","潮汐","北岸来信","山海之间"};
+      // Observe the actual hierarchy at draw time. Keep validation separate from timing.
+      long[] marks=new long[4];
+      android.view.ViewTreeObserver.OnPreDrawListener observe=()->{
+        if(marks[3]!=0 || c.searchState.status!=SearchState.Status.RESULTS)return true;
+        long now=SystemClock.elapsedRealtime();
+        ViewGroup slot=c.artSlots.get(lookup(c,"海岸线"));
+        if(slot==null || !slot.getGlobalVisibleRect(new Rect()))return true;
+        if(marks[0]==0)marks[0]=now;
+        if(marks[1]==0 && fixtureArt(shownBitmap(slot.getChildAt(1)),ref))marks[1]=now;
+        if(marks[2]==0 && marks[1]!=0 && fixtureArt(rowArtwork(c),ref))marks[2]=now;
+        if(marks[2]!=0){
+          for(String title:visibleTitles){
+            ViewGroup s=c.artSlots.get(lookup(c,title));
+            if(s==null || !(s.getTag() instanceof Bitmap) || shownBitmap(s.getChildAt(1))!=s.getTag())return true;
+          }
+          marks[3]=now;
+        }
+        return true;
+      };
+      runOnMainSync(()->{c.getViewTreeObserver().addOnPreDrawListener(observe);c.query.setText("Drive");c.submit();});
       try{
-        expect("matching search sleeve before playback",()->fixtureArt(rowArtwork(c),ref));
+        expect("loading",()->lookup(c,"正在搜索…")!=null);
+        boolean[] flash={false};
+        expect("four totals from official search",()->{
+          if(lookup(c,"暂无匹配结果，试试其他关键词")!=null)flash[0]=true;
+          return lookup(c,"单曲 16")!=null && lookup(c,"专辑 4")!=null && lookup(c,"歌手 4")!=null && lookup(c,"歌单 4")!=null && lookup(c,"海岸线")!=null;
+        });
+        if(flash[0])throw new AssertionError("early empty state");
+        // Confirming a matching preview changes a tag without necessarily invalidating the view.
+        expect("matching search sleeve before playback",()->{observe.onPreDraw();return fixtureArt(rowArtwork(c),ref);});
         long[] hiddenSince={0};
         expect("search keyboard stays dismissed",()->{
           if(c.query.hasFocus() || (Build.VERSION.SDK_INT>=30 && (c.getRootWindowInsets()==null || c.getRootWindowInsets().isVisible(WindowInsets.Type.ime())))){
@@ -673,31 +755,42 @@ public final class DriveChecks extends Instrumentation {
           return now-hiddenSince[0]>=1000;
         });
         expect("six confirmed search covers without duplicate layers",()->{
-          for(String title:new String[]{"暮色公路","海岸线","沿海日记","潮汐","北岸来信","山海之间"}){
+          observe.onPreDraw();
+          for(String title:visibleTitles){
             ViewGroup slot=c.artSlots.get(lookup(c,title));
             if(slot==null || slot.getChildCount()!=2 || !(slot.getTag() instanceof Bitmap)
                 || shownBitmap(slot.getChildAt(1))!=slot.getTag() || !fixtureArt((Bitmap)slot.getTag(),ref))return false;
           }
           return true;
         });
-      }finally{shot("search-results");}
+      }finally{
+        runOnMainSync(()->c.getViewTreeObserver().removeOnPreDrawListener(observe));
+        if(marks[0]!=0 && marks[3]!=0)result.append("covers previewMs="+(marks[1]-marks[0])+" stableMs="+(marks[2]-marks[0])+" sixMs="+(marks[3]-marks[0])+"\n");
+        shot("search-results");
+      }
       Bitmap first=rowArtwork(c);
       java.util.ArrayList<Long> times=new java.util.ArrayList<>();
+      int[] missing={0};
       android.view.Window.OnFrameMetricsAvailableListener frames=(window,metrics,dropped)->{
+        missing[0]+=dropped;
         long ns=metrics.getMetric(android.view.FrameMetrics.TOTAL_DURATION);
         if(ns>0)times.add(ns);
       };
       runOnMainSync(()->d.host.getWindow().addOnFrameMetricsAvailableListener(frames,b.main));
       try{
-        for(String[] pair:new String[][]{{"专辑 4","沿海日记"},{"歌手 4","旅人"},{"歌单 4","沿海自驾"},{"单曲 16","海岸线"}}){
-          click(pair[0]);expect("selected "+pair[0],()->lookup(c,pair[0])!=null && lookup(c,pair[0]).isSelected() && lookup(c,pair[1])!=null && c.searchState.status==SearchState.Status.RESULTS);
+        for(int pass=0;pass<3;pass++){
+          long lap=SystemClock.elapsedRealtime();
+          for(String[] pair:new String[][]{{"专辑 4","沿海日记"},{"歌手 4","旅人"},{"歌单 4","沿海自驾"},{"单曲 16","海岸线"}}){
+            click(pair[0]);expect("selected "+pair[0],()->lookup(c,pair[0])!=null && lookup(c,pair[0]).isSelected() && lookup(c,pair[1])!=null && c.searchState.status==SearchState.Status.RESULTS);
+          }
+          result.append("four switches ms=").append(SystemClock.elapsedRealtime()-lap).append('\n');
+          expect("cache survives tab switch",()->rowArtwork(c)==first && fixtureArt(first,ref));
         }
-        expect("cache survives tab switch",()->rowArtwork(c)==first && fixtureArt(first,ref));
       }finally{
         runOnMainSync(()->{
           d.host.getWindow().removeOnFrameMetricsAvailableListener(frames);
           java.util.Collections.sort(times);int size=times.size();
-          if(size>0)result.append("category frames="+size+" median="+times.get(size/2)/1000000+"ms p95="+times.get((size-1)*95/100)/1000000+"ms\n");
+          if(size>0)result.append("category frames="+size+" median="+times.get(size/2)/1000000+"ms p95="+times.get((size-1)*95/100)/1000000+"ms missedCallbacks="+missing[0]+"\n");
         });
       }
       for(String term:new String[]{"NoMatch229","Fail229"}){
@@ -1228,7 +1321,7 @@ public final class DriveChecks extends Instrumentation {
     focusTest=args!=null && "focus".equals(args.getString("fixture"));
     voiceListTest=args!=null && "voice-list".equals(args.getString("fixture"));
     String key=args==null?"":args.getString("fixture","");
-    if(key.matches("host-timeline|search-state|search-detail|artist-play|artist-albums|intent-controls|voice-album|voice-album-last|voice-history|voice-favorites|voice-downloads|voice-guards|voice-expiry|voice-chart|voice-background|session-probe"))extraFixture=key;
+    if(key.matches("host-timeline|search-entry|search-state|search-detail|artist-play|artist-albums|intent-controls|voice-album|voice-album-last|voice-history|voice-favorites|voice-downloads|voice-guards|voice-expiry|voice-chart|voice-background|session-probe"))extraFixture=key;
     originalTest=key.matches("original-wide|wide-controls|wide-source|wide-actions|wide-voice|wide-queue|wide-continuous|wide-settings|stream");
     if(originalTest || key.equals("split-safe"))playerCase=key;
     if(key.matches("player-tabs|system-lyrics|card-refresh|loading|voice-resume|source-(all|recovery|manual|delayed|stuck|late|silent|slow|restore|race|cancel|denied|twice|return|replay|type|card|blocked|lost|expired|stall)")){protocolTest=true;playerCase=key;}
@@ -1645,6 +1738,21 @@ public final class DriveChecks extends Instrumentation {
     h.post(probe);
     boolean ok = pass.await(40, TimeUnit.SECONDS); h.removeCallbacks(probe);
     if (!ok) {
+      if(d!=null && (extraFixture.startsWith("search-") || extraFixture.startsWith("artist-"))){
+        runOnMainSync(()->{
+          Cockpit c=d.cockpit;long now=SystemClock.uptimeMillis();
+          result.append("navigation goal="+c.goal+" leaving="+c.leaving+" preview="+c.preview+" steps="+c.steps
+              +" active="+c.active+" manual="+c.manual+" disabled="+c.disabled+" returning="+c.returning
+              +" small="+c.small+" full="+d.full+" wide="+d.originalWide()+" queryFocus="+c.query.hasFocus()
+              +" routeRemaining="+(c.routeDeadline-now)+" goalRemaining="+(c.goalDeadline-now)+" status="+c.searchState.status+"\n");
+          try{
+            MusicSurface.Page p=c.surface.snapshot();MusicSurface.Entry icon=p.glass();
+            result.append("host page="+c.identify(p)+" editors="+p.editors+" tabs="+p.tabs()+" search="+p.search()
+                +" labeled="+(p.action("搜索")!=null)+" icon="+(icon==null?"none":icon.id+"/"+icon.rect.toShortString())+"\n");
+          }catch(ReflectiveOperationException | RuntimeException unavailable){result.append("host unavailable\n");}
+        });
+        if(d.cockpit.isShown() && d.cockpit.current.editors<2)try{shot("failure-"+extraFixture);}catch(Exception | AssertionError ignored){}
+      }
       if(settingsTest || originalTest){
         shot("failure-"+(settingsTest?"settings":playerCase));
         runOnMainSync(()->{try{

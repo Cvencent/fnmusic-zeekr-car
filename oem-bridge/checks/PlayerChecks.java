@@ -25,6 +25,18 @@ final class PlayerChecks {
     main(t,()->{d.root.removeCallbacks(d.cockpit.watch);d.cockpit.disabled=true;d.cockpit.show();d.fit();d.render();});
     t.expect("player fixture",()->!d.cockpit.isShown() && d.host.hasWindowFocus() && d.tabs[0].isShown() && d.b.lines.size()==4 && d.b.queue.size()==2
         && d.glass.stage!=null && d.glass.fallback!=null);
+    main(t,()->{
+      Cockpit c=d.cockpit;
+      boolean active=c.active;
+      try{
+        c.disabled=false;c.active=true;c.show();
+        require(c.isShown() && d.getAlpha()==0f,"covered deck is still composited");
+        d.seek.setProgress(0);c.active=false;c.show();
+        int progress=(int)(d.b.position()*10000/d.b.length);
+        require(d.getAlpha()==1f && progress>0 && Math.abs(progress-d.seek.getProgress())<100,"first revealed frame has stale progress");
+      }finally{c.disabled=true;c.active=active;c.show();}
+    });
+    t.result.append("covered deck restores first-frame seek OK\n");
     cycle(t,d,"split");
     cycle(t,d,"split-repeat");
     // Touch immediately after the first full-width draw, during the entry animation.
@@ -50,6 +62,21 @@ final class PlayerChecks {
     t.result.append("window taps: first-frame return, all tabs and return at center and four edges with drift, cancel and drag OK\n");
     toggle(t,d,true,Spot.CENTER);
     cycle(t,d,"full");
+    // Repeated identical callbacks in one UI turn. Measure thread CPU, not GPU frame time.
+    long[] samples=new long[120];
+    for(int block=0;block<13;block++){
+      int start=(block-1)*10;
+      main(t,()->{
+        for(int i=0;i<10;i++){
+          long before=android.os.Debug.threadCpuTimeNanos();
+          d.render();
+          if(start>=0)samples[start+i]=android.os.Debug.threadCpuTimeNanos()-before;
+        }
+      });
+    }
+    Arrays.sort(samples);
+    t.result.append("player render CPU n=120 medianUs=").append(samples[60]/1000)
+        .append(" p95Us=").append(samples[113]/1000).append('\n');
     t.shot("tabs-player");
     tap(t,d,1);t.shot("tabs-lyrics");
     tap(t,d,2);t.shot("tabs-queue");

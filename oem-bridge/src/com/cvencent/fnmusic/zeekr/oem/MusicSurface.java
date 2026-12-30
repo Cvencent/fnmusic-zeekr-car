@@ -19,8 +19,22 @@ final class MusicSurface {
       this.id=id; this.actions=actions; this.label=label; this.rect=rect; this.edit=edit;
     }
     boolean tap(){return (actions & 1)!=0;}
-    String title(){int i=label.indexOf('\n');return (i<0?label:label.substring(0,i)).trim();}
-    String sub(){int i=label.indexOf('\n');return i<0?"":label.substring(i+1).trim().replace('\n',' ');}
+    // Only the final label determines these strings. Never retain the Flutter node.
+    private String cachedTitle, cachedSub;
+    String title(){
+      if(cachedTitle==null){
+        int i=label.indexOf('\n');
+        cachedTitle=(i<0?label:label.substring(0,i)).trim();
+      }
+      return cachedTitle;
+    }
+    String sub(){
+      if(cachedSub==null){
+        int i=label.indexOf('\n');
+        cachedSub=i<0?"":label.substring(i+1).trim().replace('\n',' ');
+      }
+      return cachedSub;
+    }
   }
   static final class Page {
     final ArrayList<Entry> items=new ArrayList<>();
@@ -31,8 +45,10 @@ final class MusicSurface {
     Entry named(String text){for(Entry e:items) if(text.equals(e.label))return e;return null;}
     boolean has(String text){return named(text)!=null;}
     boolean tabs(){return has("首页") && has("媒体库") && has("设置");}
-    boolean library(){return tabs() && (has("音乐库")||has("全部歌曲"));}
-    boolean home(){return tabs() && (has("飞牛音乐")||has("漫游")||has("最近添加专辑")||has("最近添加歌曲")) && !library() && !has("退出登录");}
+    private boolean hasLibraryHeading(){return has("音乐库")||has("全部歌曲");}
+    private boolean hasHomeHeading(){return has("飞牛音乐")||has("漫游")||has("最近添加专辑")||has("最近添加歌曲");}
+    boolean library(){return tabs() && hasLibraryHeading();}
+    boolean home(){return tabs() && hasHomeHeading() && !hasLibraryHeading() && !has("退出登录");}
     boolean search(){return editors==1 && has("取消");}
     boolean albums(){return has("新建歌单") && !tabs();}
     Entry action(String text){
@@ -63,8 +79,10 @@ final class MusicSurface {
       return null;
     }
     Entry glass(){
-      if((!home()&&!library()) || editors!=0 || has("对话框"))return null;
-      Entry title=named(home()?"飞牛音乐":"音乐库"),found=null;
+      if(editors!=0 || !tabs() || has("对话框"))return null;
+      boolean inLibrary=hasLibraryHeading();
+      if(!inLibrary && (!hasHomeHeading() || has("退出登录")))return null;
+      Entry title=named(inLibrary?"音乐库":"飞牛音乐"),found=null;
       if(title==null || title.rect.top>height*.24f)return null;
       for(Entry e:items){
         Rect r=e.rect;

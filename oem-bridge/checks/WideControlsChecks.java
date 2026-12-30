@@ -285,8 +285,15 @@ final class WideControlsChecks {
           && target(MusicSurface.find(d.flutter),row.rect.centerX(),row.rect.centerY());
     }));
     t.result.append("single screen tap ").append(point[0]).append(',').append(point[1]).append('\n');
+    int[] generation=new int[1];
+    t.runOnMainSync(()->generation[0]=b.playGeneration());
+    long touchStart=SystemClock.uptimeMillis();
     tap();
+    long injected=SystemClock.uptimeMillis()-touchStart;
+    t.runOnMainSync(()->t.result.append("gesture injection ms=").append(injected)
+        .append(" generation before=").append(generation[0]).append(" after=").append(b.playGeneration()).append('\n'));
     playing(song);
+    t.expect("single tap observed by bridge",()->b.playGeneration()!=generation[0]);
     flutter("暂停",p->mini(p,"暂停"));paused(song);
     flutter("播放",p->mini(p,"播放"));playing(song);
     rail("暂停");paused(song);rail("播放");playing(song);

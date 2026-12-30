@@ -16,22 +16,21 @@ final class SearchState {
   }
   // Flutter labels contain the total on a second line. Visible songs are only a viewport.
   private static final Pattern TAB=Pattern.compile("(单曲|歌曲|专辑|歌手|歌单|综合)\\s*[（(]?([0-9][0-9,]*\\+?)?[）)]?");
+  private static String normalize(String name){return "歌曲".equals(name)?"单曲":name;}
   static String category(String label){
     Matcher m=TAB.matcher(label);
-    return m.matches()?("歌曲".equals(m.group(1))?"单曲":m.group(1)):"";
-  }
-  static String caption(String label){
-    Matcher m=TAB.matcher(label);
-    return m.matches() && m.group(2)!=null?category(label)+" "+m.group(2):category(label);
+    return m.matches()?normalize(m.group(1)):"";
   }
   static final class Frame {
     final LinkedHashSet<String> rows=new LinkedHashSet<>();
     final LinkedHashMap<String,String> tabs=new LinkedHashMap<>();
     String selected="";
     void tab(String label,boolean active){
-      String name=category(label);
-      if(name.isEmpty())return;
-      tabs.put(name,caption(label));if(active)selected=name;
+      Matcher match=TAB.matcher(label);
+      if(!match.matches())return;
+      String name=normalize(match.group(1)),count=match.group(2);
+      tabs.put(name,count==null?name:name+" "+count);
+      if(active)selected=name;
     }
     String empty="",failure="";
     boolean loading;
