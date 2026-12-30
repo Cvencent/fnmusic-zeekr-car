@@ -15,7 +15,7 @@ final class Glass {
   final Deck deck;
   final WeakHashMap<Pane,Boolean> panes=new WeakHashMap<>();
   final DecelerateInterpolator ease=new DecelerateInterpolator(2f);
-  Bitmap road, album, stage, fallback;
+  Bitmap road, album, stage, fallback, artwork;
   Glass(Deck d){deck=d;}
   boolean motion(){
     return deck.motionEnabled && !deck.conserve && deck.getWindowVisibility()==View.VISIBLE
@@ -43,7 +43,15 @@ final class Glass {
     for(Pane pane:panes.keySet())if(pane!=null)pane.invalidateSelf();
     Bitmap light=album!=null?album:road;
     if(deck.cockpit!=null)swap(deck.cockpit.ambient,light);
-    swap(deck.backdrop,stage!=null?stage:deck.b.title.isEmpty()?null:fallback);
+    refreshBackdrop();
+  }
+  void refreshBackdrop(){
+    Bitmap next=deck.full?artwork:stage;
+    if(next==null && !deck.b.title.isEmpty())next=fallback;
+    // Never blend the previous track into a newly selected cover or its placeholder.
+    if(deck.backdrop.getTag()==next)return;
+    deck.backdrop.setTag(next);
+    deck.backdrop.setImageBitmap(next);
   }
   private void swap(ImageView target,Bitmap bitmap){
     if(target.getTag()==bitmap)return;

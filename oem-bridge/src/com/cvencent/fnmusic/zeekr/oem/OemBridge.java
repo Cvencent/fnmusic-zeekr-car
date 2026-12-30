@@ -79,8 +79,48 @@ public final class OemBridge {
   private volatile int artSequence;
   private final ArtworkCheck artworkCheck=new ArtworkCheck();
   private boolean listArt;
-  private int lyricGeneration;
-  private long lastLyricsRead=-1;
+  private volatile int lyricGeneration;
+  private boolean fallbackStarted;
+  private Map<String,Object> lyricPayload=Collections.emptyMap();
+  private String lyricTrack="",lyricArtKey="";
+  private Runnable retryLyrics;
+  private static final int[] RETRY_MS={350,900,2200,4800,8500};
+  private void cancelLyricsRead(){
+    ++lyricGeneration;
+    if(retryLyrics!=null){main.removeCallbacks(retryLyrics);retryLyrics=null;}
+  }
+  private boolean acceptLyrics(String text,boolean fallback){
+    if(text.isEmpty() || text.equals(raw))return false;
+    List<LrcParser.Line> next=LrcParser.parse(text);
+    if(next.isEmpty() || next.size()<lines.size())return false;
+    if(next.size()==lines.size()){
+      if(fallback && !NativeLyrics.broader(next,lines))return false;
+      if(NativeLyrics.broader(lines,next))return false;
+      boolean identical=true;
+      for(int i=0;i<next.size();i++)if(next.get(i).timeMs!=lines.get(i).timeMs || !next.get(i).text.equals(lines.get(i).text)){
+        identical=false;break;
+      }
+      if(identical)return false;
+    }
+    lines=next;raw=text;vehicleTimeline=timeline(next);return true;
+  }
+  private void readLyrics(MediaMetadataCompat item,HostLyricCache cache,int generation,int attempt){
+    if(owner==null || generation!=lyricGeneration || !NativeLyrics.window(lines))return;
+    io.execute(()->{
+      if(generation!=lyricGeneration)return;
+      String direct=attempt==0?NativeLyrics.readOffline(ctx,item):"";
+      String timed=direct.isEmpty() || NativeLyrics.window(LrcParser.parse(direct))?cache.read(ctx):"";
+      main.post(()->{
+        if(owner==null || generation!=lyricGeneration || !NativeLyrics.window(lines))return;
+        boolean updated=acceptLyrics(direct,true);
+        if(acceptLyrics(timed,true) || updated)publish();
+        if(NativeLyrics.window(lines) && cache.eligible() && attempt<RETRY_MS.length){
+          retryLyrics=()->readLyrics(null,cache,generation,attempt+1);
+          main.postDelayed(retryLyrics,RETRY_MS[attempt]);
+        }
+      });
+    });
+  }
   private Bitmap cachedRow(){
     return screen==null || screen.cockpit==null?null:screen.cockpit.matchedCover(title,artist);
   }
@@ -169,7 +209,6 @@ public final class OemBridge {
     if(liveLine.isEmpty())return;
     resetLive();
     if(screen!=null)screen.updateCaption();
-    overlay.run();
   }
   void resetLive(){gapPending=false;main.removeCallbacks(clearGap);liveLine=previousLine="";lastPosition=-1;}
   private boolean gapPending;
@@ -220,8 +259,9 @@ public final class OemBridge {
   long activeId(){return nativeQueue!=null && nativeQueue.usingRows()?nativeQueue.currentId():state==null?-1:state.getActiveQueueItemId();}
   int modeIndex(){return nativeQueue!=null?nativeQueue.mode:shuffle>0?2:repeat==1?1:repeat==2?0:3;}
 
-  final LyricWindow overlay;
-  private OemBridge(Context context) { ctx = context.getApplicationContext();overlay=new LyricWindow(this); }
+  boolean foreground;
+  final SharedPreferences prefs;
+  private OemBridge(Context context) { ctx = context.getApplicationContext();prefs=ctx.getSharedPreferences("drive_layout",0); }
   final TreeMap<Long,String> receivedLines=new TreeMap<>();
   String vehicleLyrics(){
     if(!raw.isEmpty())return vehicleTimeline;
@@ -247,10 +287,10 @@ public final class OemBridge {
       public void onActivityDestroyed(Activity a) {
         if (live.screen != null && live.screen.getContext() == a) live.screen = null;
       }
-      public void onActivityStarted(Activity a) {if(a.getClass().getName().equals("com.trim.music.MainActivity")){live.overlay.foreground=true;live.overlay.run();}}
-      public void onActivityResumed(Activity a) {if(a.getClass().getName().equals("com.trim.music.MainActivity"))live.overlay.resumed();}
+      public void onActivityStarted(Activity a) {if(a.getClass().getName().equals("com.trim.music.MainActivity")){live.foreground=true;}}
+      public void onActivityResumed(Activity a) {if(a.getClass().getName().equals("com.trim.music.MainActivity"))live.foreground=true;}
       public void onActivityPaused(Activity a) {}
-      public void onActivityStopped(Activity a) {if(live.screen!=null && live.screen.host==a){live.overlay.foreground=false;live.overlay.run();}}
+      public void onActivityStopped(Activity a) {if(live.screen!=null && live.screen.host==a){live.foreground=false;}}
       public void onActivitySaveInstanceState(Activity a, Bundle b) {}
     });
   }
@@ -276,7 +316,6 @@ public final class OemBridge {
   private String playNote="";
   private long noteUntil;
   boolean standardMode(){return standard;}
-  boolean overlaySourceLost(){return !standard && link!=null && link.sourceUnavailable();}
   void inspectSource(java.util.function.Consumer<String> show){
     CarMediaLink active=link;
     if(active!=null && !standard)active.inspectOwner(result->{if(active==link && !standard)show.accept(result);});
@@ -288,7 +327,7 @@ public final class OemBridge {
     String card=link==null?"":link.cardReport();
     return (card.isEmpty()?source+"\n":"")+status+"\n"+transport+"    队列 "+queue.size()+" 首    "+lyricsStatus()
         +card+"\n封面 "+(art==null?"暂无":listArt?"曲库缩略图":"播放器")+" · "+CoverProvider.status(cover)+" · 进度 "+position()/1000+" 秒"
-        +"\n悬浮歌词 · "+overlay.status()
+        +"\n系统歌词 · 跟随车机"
         +"\n本次运行点播提交 "+touchDispatches+" 次 · 已略过后台点击音 "+hiddenClicks+" 次"
         +(playNote.isEmpty()?"":"\n"+playNote);
   }
@@ -337,13 +376,13 @@ public final class OemBridge {
     // consistent while the session still reports an active buffer. Do not
     // re-arm the timer or submit a second start. A long press cancels it.
     if(expired==Load.BUFFER && buffering(playbackCode())){
-      if(overlay.foreground)feedback("仍在缓冲，请检查网络，长按播放键可停止等待");
+      if(foreground)feedback("仍在缓冲，请检查网络，长按播放键可停止等待");
       return;
     }
     cancelLoading();
     if(!touch && expired!=Load.BUFFER)return;
     if(expired==Load.SOURCE)cancelStart();
-    if(!overlay.foreground)return;
+    if(!foreground)return;
     if(expired==Load.SOURCE)feedback("车机未确认切源，请检查车机连接状态");
     else if(expired==Load.BUFFER)feedback("歌曲正在缓冲，请检查车机网络");
     else if(controls==null)feedback("飞牛播放服务未连接，请打开原版页面检查");
@@ -364,7 +403,7 @@ public final class OemBridge {
   private void feedback(String message){
     playNote=message;noteUntil=SystemClock.elapsedRealtime()+6500;
     EventLog.log("播放",message);
-    if(overlay.foreground){toast(message);refresh();main.postDelayed(this::refresh,6600);}
+    if(foreground){toast(message);refresh();main.postDelayed(this::refresh,6600);}
   }
   void toggleCarMode(){
     standard=!standard;
@@ -466,7 +505,7 @@ public final class OemBridge {
     },error->{
       if(touchLoadSerial==serial)cancelLoading();
       if(error.equals("播放请求已取消"))return;
-      feedback("车机未确认切源，可在更多 → 车机连接状态切换到标准安卓播放");
+      feedback("车机未确认切源，请在更多中点「切到飞牛音源」");
     });
   }
   void beforePlay(Runnable action){
@@ -550,7 +589,12 @@ public final class OemBridge {
         if(serial!=playSerial || target!=controls || !track.equals(id)){
           rejected.accept("播放请求已取消");return;
         }
-        if(SystemClock.elapsedRealtime()>=until){rejected.accept("飞牛仍在等待播放状态确认");return;}
+        // A delayed main-thread tick can run after the PAUSED callback. Apply the
+        // wait limit only to an unresolved buffer, and never revive an old request.
+        long now=SystemClock.elapsedRealtime();
+        if(now>=until+1500 || (now>=until && buffering(playbackCode()))){
+          rejected.accept("飞牛仍在等待播放状态确认");return;
+        }
         if(buffering(playbackCode())){main.postDelayed(this,80);return;}
         if(playbackCode()!=STATE_PAUSED && !playing()){rejected.accept("当前播放状态已变化");return;}
         resume.run();
@@ -662,7 +706,6 @@ public final class OemBridge {
     controller = null; controls = null; link = null; state = null; pending = null;
     queue = Collections.emptyList(); status = "播放服务已停止";
     metadata(null);
-    overlay.hide();
   }
   void bind(Object service, MediaSessionCompat session) {
     if (controller != null) detach();
@@ -720,8 +763,7 @@ public final class OemBridge {
     Intent launch=ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
     PendingIntent open=PendingIntent.getActivity(ctx,0,launch,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
     link=new CarMediaLink(ctx,controls,open,text->status=text);
-    link.sourceLost=()->{if(owner==service){pauseRequested();overlay.run();if(nativeQueue!=null)nativeQueue.cancel();}};
-    link.sourceGranted=()->{if(owner==service)overlay.run();};
+    link.sourceLost=()->{if(owner==service){pauseRequested();if(nativeQueue!=null)nativeQueue.cancel();}};
     link.search=this::search;
     link.commands=new CarCommands(this,link)::run;
   }
@@ -758,9 +800,10 @@ public final class OemBridge {
     if (playing() && stamp > 0 && t>=0) {
       long age=Math.max(0,SystemClock.elapsedRealtime()-stamp);
       // At startup the host can report PLAYING before it has decoded any audio.
-      // Extrapolate at most one host tick until the first samples have advanced.
+      // While no decoded buffer is ahead of the start position, display only
+      // the host sample. Adding a tick here amplifies the first buffer correction.
       // Always accept the new raw position, including seeks, replay and track changes.
-      if(t<2000 && state.getBufferedPosition()<=t)age=Math.min(age,250);
+      if(t<2000 && state.getBufferedPosition()<=t)age=0;
       t+=(long)(age*state.getPlaybackSpeed());
     }
     return Math.max(0, length > 0 ? Math.min(t, length) : t);
@@ -782,7 +825,6 @@ public final class OemBridge {
         .timing(lines,state==null?1f:state.getPlaybackSpeed());
   }
   void publish() {
-    overlay.run();
     if (link != null) {
       syncAutoPlay();
       link.update(vehicleInfo());
@@ -819,12 +861,23 @@ public final class OemBridge {
     length = m == null ? 0 : Math.max(0, m.getLong(METADATA_KEY_DURATION));
     String next = field(m, METADATA_KEY_MEDIA_ID);
     if (next.isEmpty() || next.contains("://") || next.length() > 180) next = title.isEmpty() ? "" : UUID.nameUUIDFromBytes((title + "\n" + artist + "\n" + album).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
-    boolean changed=!id.equals(next) || !title.equals(oldTitle) || m==null;
+    String track=field(m,"trackGuid");if(track.isEmpty())track=field(m,"trackGUID");
+    String sourceKey=field(m,"artworkCacheKey");
+    boolean changed=!id.equals(next) || !title.equals(oldTitle) || m==null
+        || (!track.isEmpty() && !lyricTrack.isEmpty() && !track.equals(lyricTrack));
+    boolean sourceChanged=!sourceKey.isEmpty() && !sourceKey.equals(lyricArtKey);
+    if(changed || (!track.isEmpty() && !track.equals(lyricTrack)) || sourceChanged){
+      cancelLyricsRead();fallbackStarted=false;lyricPayload=Collections.emptyMap();
+      if(changed || (!lyricArtKey.isEmpty() && sourceChanged)){
+        receivedLines.clear();liveTimeline="";setLyrics("");resetLive();
+      }
+      if(changed || !track.isEmpty())lyricTrack=track;
+      if(changed || !sourceKey.isEmpty())lyricArtKey=sourceKey;
+    }
     if(changed){
       if(network!=null)network.cancel();
       explicitPauseSerial=-1;
-      ++pauseGeneration;++lyricGeneration;lastLyricsRead=-1;receivedLines.clear();
-      liveTimeline=vehicleTranslation="";setLyrics("");resetLive();
+      ++pauseGeneration;vehicleTranslation="";
     }
     if(changed || (!oldArtist.isEmpty() && !artist.isEmpty() && !oldArtist.equals(artist))){
       ++artSequence;clearCover();++revision;artworkKey="";art=null;listArt=false;
@@ -840,23 +893,10 @@ public final class OemBridge {
       if(key.isEmpty())key=field(m,METADATA_KEY_ALBUM_ART_URI);
       if(key.isEmpty())key=field(m,METADATA_KEY_ART_URI);
       readArtwork(m,key);
-      boolean nested=false;
-      for(String name:m.keySet()){
-        if(!LYRIC_FIELD.matcher(name).matches())continue;
-        Object value=m.getBundle().get(name);
-        if(value instanceof String && (value.equals(raw) || (NativeLyrics.plain((String)value) && setLyrics((String)value))))break;
-        nested=true;
-      }
-      long now=SystemClock.elapsedRealtime();
-      if(raw.isEmpty() && (lastLyricsRead<0 || (nested && now-lastLyricsRead>=2000))){
-        lastLyricsRead=now;
-        int generation=++lyricGeneration;
-        io.execute(()->{
-          String timed=NativeLyrics.read(ctx,m);
-          if(!timed.isEmpty())main.post(()->{
-            if(owner!=null && generation==lyricGeneration && raw.isEmpty() && setLyrics(timed))publish();
-          });
-        });
+      readFrameLyrics(m);
+      if(!fallbackStarted && NativeLyrics.window(lines)){
+        fallbackStarted=true;
+        readLyrics(m,new HostLyricCache(m),lyricGeneration,0);
       }
     }
     boolean oldHeart=heartSupported,oldLiked=liked;
@@ -882,7 +922,6 @@ public final class OemBridge {
       if(!oldLine.equals(liveLine)){
         if(screen!=null)screen.updateCaption();
         if(link!=null && raw.isEmpty())link.update(vehicleInfo());
-        overlay.run();
       }
       return;
     }
@@ -893,7 +932,40 @@ public final class OemBridge {
       io.execute(() -> writeCover(bitmap, token));
     }
   }
-  static final java.util.regex.Pattern LYRIC_FIELD=java.util.regex.Pattern.compile("(?i)(.*[._])?(lrc|lyrics?|lyriccontent|syncedlyrics|fulllyrics|ohosavsessionlyric)");
+  static final java.util.regex.Pattern LYRIC_FIELD=NativeLyrics.KEY;
+  private void readFrameLyrics(MediaMetadataCompat m){
+    Bundle item=null;
+    Map<String,Object> payload=new HashMap<>();
+    for(String name:m.keySet()){
+      if(name==null || !("extras".equals(name) || LYRIC_FIELD.matcher(name).matches()))continue;
+      if(item==null)item=m.getBundle();
+      Object value=item.get(name);
+      if(value==null || "".equals(value))continue;
+      if("extras".equals(name) && value instanceof Bundle){
+        Bundle extras=(Bundle)value;
+        for(String key:extras.keySet())if(key!=null && LYRIC_FIELD.matcher(key).matches())payload.put("extras/"+key,extras.get(key));
+      }else payload.put(name,value);
+    }
+    // Subtitle-only callbacks neither cancel a pending full lyric nor restart disk lookup.
+    if(payload.isEmpty() || payload.equals(lyricPayload))return;
+    lyricPayload=payload;
+    if(payload.size()==1 && !payload.containsKey("extras")){
+      Object value=payload.values().iterator().next();
+      if(raw.equals(value))return;
+      if(value instanceof String && NativeLyrics.plain((String)value)){
+        acceptLyrics((String)value,false);return;
+      }
+    }
+    int generation=lyricGeneration;
+    io.execute(()->{
+      if(generation!=lyricGeneration)return;
+      String timed=NativeLyrics.read(null,m);
+      main.post(()->{
+        // A newer caption can arrive before a longer JSON timeline finishes decoding.
+        if(owner!=null && generation==lyricGeneration && acceptLyrics(timed,payload!=lyricPayload))publish();
+      });
+    });
+  }
   private static final java.util.regex.Pattern TRANSLATION_FIELD=java.util.regex.Pattern.compile("(?i)(.*[._])?(translatedlyrics|translatedlrc|tlyric|translationlrc)");
   boolean setLyrics(String data) {
     if (data.length() > 65536 || data.chars().filter(c -> c == '[').limit(4097).count() > 4096) return false;
@@ -948,7 +1020,7 @@ public final class OemBridge {
         }
         if(words.isEmpty())return;
         clean.putBoolean("browseOnly","android.intent.action.MEDIA_SEARCH".equals(action));
-        if(live.screen==null || !live.overlay.foreground){
+        if(live.screen==null || !live.foreground){
           Intent launch=getPackageManager().getLaunchIntentForPackage(getPackageName());
           if(launch==null)return;
           startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -1061,7 +1133,7 @@ public final class OemBridge {
     // The host advertises search and queue jumps but can ignore them. Calling play()
     // after such a jump would resume the old track before the requested one is found.
     if(!browse && !req.listOnly && !req.albumSearch() && group.isEmpty() &&
-        !req.keyword().trim().isEmpty() && (!overlay.foreground || screen==null || !screen.host.hasWindowFocus())){
+        !req.keyword().trim().isEmpty() && (!foreground || screen==null || !screen.host.hasWindowFocus())){
       restoreForSong(req);
       return;
     }
@@ -1093,7 +1165,7 @@ public final class OemBridge {
     cancelStart();
     int serial=searchSerial;
     long until=SystemClock.elapsedRealtime()+6000;
-    if(!overlay.foreground || screen==null){
+    if(!foreground || screen==null){
       try{
         Intent launch=ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
         if(launch==null){endRequest(req,OPEN_FAILED);return;}

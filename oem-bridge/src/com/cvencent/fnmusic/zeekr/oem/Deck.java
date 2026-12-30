@@ -36,7 +36,7 @@ final class Deck extends FrameLayout {
   final Transport play;
   final TextView[] tabs = new TextView[3];
   final LinearLayout captions;
-  final TextView current, liveNote;
+  final TextView current;
   final TextView[] history = new TextView[3];
   TextView lyricProbe;
   Object lastTranslations;
@@ -81,7 +81,7 @@ final class Deck extends FrameLayout {
   boolean full, tracking, compact;
   int page, lastLine = -2, insetTop, insetBottom, insetRight, paneWidth, paneHeight;
   // The car launcher can draw its climate strip without reporting a navigation inset.
-  static final int DEFAULT_DOCK = 12;
+  static final int DEFAULT_DOCK = 10;
   int dockPercent, reportedBottom;
   int lyricPercent=100,fontPercent=100,sidePercent=100;
   boolean pairedLyrics=true,motionEnabled=true,showTranslation=true;
@@ -120,6 +120,7 @@ final class Deck extends FrameLayout {
   Object lastRows;
   String currentId = "";
   Bitmap currentArt;
+  private volatile int artGeneration;
   private boolean backgroundRequested;
   final Runnable tick = new Runnable() {
     public void run() {
@@ -253,8 +254,7 @@ final class Deck extends FrameLayout {
     current=label("",32,INK);current.setTypeface(Typeface.DEFAULT_BOLD);current.setSingleLine(false);
     captions.addView(current,new LinearLayout.LayoutParams(-1,-2));
     current.setLineSpacing(dp(3),1f);
-    liveNote=label("仅实时歌词",14,SOFT);
-    captions.addView(liveNote,new LinearLayout.LayoutParams(-1,0,1));
+    captions.addView(new Space(a),new LinearLayout.LayoutParams(-1,0,1));
     footer = col();footer.setBackground(glass.panel(30));stack.addView(footer, new LinearLayout.LayoutParams(-1,-2));
     expand.setBackground(glass.surface(24,false));
     LinearLayout time = row(); footer.addView(time, wide(48));
@@ -297,7 +297,7 @@ final class Deck extends FrameLayout {
   }
   SharedPreferences dockPrefs() { return host.getSharedPreferences("drive_layout", Context.MODE_PRIVATE); }
   void adjustDock() {
-    int[] values = {0, 8, 10, DEFAULT_DOCK, 14, 16, 18};
+    int[] values = {0, 8, 10, 12, 14, 16, 18};
     String[] labels = new String[values.length];
     int selected=-1;
     for (int i=0; i<values.length; i++) {
@@ -418,7 +418,7 @@ final class Deck extends FrameLayout {
     footer.getChildAt(0).setLayoutParams(wide(48));
     for(TextView stamp:new TextView[]{start,end}){stamp.setLayoutParams(fixed(compact?68:84,48));size(stamp,compact?13:15);}
     credits.setLayoutParams(wide(compact?30:40));artist.setLayoutParams(wide(compact?30:38));
-    size(liveNote,14);current.setLineSpacing(dp(3),1f);
+    current.setLineSpacing(dp(3),1f);
     for(TextView line:history)line.setPadding(0,dp(5),0,dp(5));
     source.setVisibility(compact ? GONE : VISIBLE);
     expand.setText(full ? (cockpit!=null && cockpit.active ? "返回" : "分屏") : cockpit!=null && cockpit.manual ? "车机" : "全屏");
@@ -466,12 +466,17 @@ final class Deck extends FrameLayout {
       }
       list=page==2?queueList:lyricList;
     }
-    int style=idle?0:b.art!=null?1:2;
+    Bitmap image=b.art!=null&&!b.art.isRecycled()?b.art:null;
+    boolean immersive=full && ready && image!=null;
+    int style=idle?0:immersive?3:image!=null?1:2;
     if(shadeStyle!=style){
       shadeStyle=style;
-      shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-        idle ? new int[]{0x99100813,0x060d0610,0x180d0610,0xe808050e} : new int[]{0x4a0a090f,0x21090811,0x34090810,0x8408060e}));
-      if(currentArt==null)glass.refresh();
+      GradientDrawable vertical=new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+        idle ? new int[]{0x99100813,0x060d0610,0x180d0610,0xe808050e} : immersive ?
+        new int[]{0x9c090811,0x42090811,0x58090811,0xc008060e} : new int[]{0x4a0a090f,0x21090811,0x34090810,0x8408060e});
+      shade.setBackground(immersive?new LayerDrawable(new Drawable[]{vertical,
+          new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,new int[]{0x1a0a0912,0x510a0912,0x670a0912})}):vertical);
+      glass.refreshBackdrop();
     }
     showingLive=page==1 && ready && !hasRows && !b.liveLine.isEmpty();
     captions.setVisibility(showingLive?VISIBLE:GONE);
@@ -492,7 +497,6 @@ final class Deck extends FrameLayout {
     current.setMaxLines(compact?2:4);
     int gap=dp(compact?4:9);current.setPadding(0,gap,0,gap);
     captions.setPadding(dp(12),0,dp(12),0);
-    liveNote.setGravity(align|Gravity.TOP);liveNote.setPadding(0,gap,0,0);
     for(TextView line:history){lyricSize(line,lyricPoints(false));line.setGravity(align|Gravity.CENTER_VERTICAL);}
     // Keep the first screen of available rows laid out in the compatibility
     // player. Invisible lists neither draw nor receive touches, and returning to
@@ -516,19 +520,29 @@ final class Deck extends FrameLayout {
     size(title,paired?24:compact?21:full?42:32); size(artist,compact?14:paired?16:19);
     footer.setVisibility(ready ? VISIBLE : GONE);
     if (!currentId.equals(b.id)) { currentId = b.id; lastLine = -2; tracking = false; manualScroll = 0; }
-    if (currentArt != b.art || (b.art!=null && cover.jacket.getDrawable()==null)) {
-      Bitmap image=b.art!=null&&!b.art.isRecycled()?b.art:null;
+    if (currentArt != image || (image!=null && cover.jacket.getDrawable()==null)) {
+      int generation=++artGeneration;
       currentArt=image;cover.art(image);
-      if(image==null){glass.album=glass.stage=null;glass.refresh();}
-      else if(full)glass.enter(cover.jacket,6,280);
+      glass.album=glass.stage=glass.artwork=null;
+      glass.refresh();
+      if(image!=null && full)glass.enter(cover.jacket,6,280);
       if(image!=null)b.io.execute(()->{
+        if(generation!=artGeneration || image.isRecycled())return;
+        Bitmap input=image;
         try{
-          Bitmap stage=AlbumSleeve.stage(image);
-          Bitmap ambient=AlbumSleeve.ambient(android.os.Build.VERSION.SDK_INT>=26 && image.getConfig()==Bitmap.Config.HARDWARE?stage:image);
-          b.main.post(()->{if(b.screen==this && currentArt==image){glass.album=ambient;glass.stage=stage;glass.refresh();}});
+          if(android.os.Build.VERSION.SDK_INT>=26 && image.getConfig()==Bitmap.Config.HARDWARE)
+            input=image.copy(Bitmap.Config.ARGB_8888,false);
+          if(input==null)return;
+          Bitmap stage=AlbumSleeve.stage(input);
+          if(generation!=artGeneration)return;
+          Bitmap ambient=AlbumSleeve.ambient(input),artwork=AlbumSleeve.backdrop(input);
+          b.main.post(()->{
+            if(b.screen!=this || generation!=artGeneration || b.art!=image || image.isRecycled())return;
+            glass.album=ambient;glass.stage=stage;glass.artwork=artwork;glass.refresh();
+          });
         }catch(RuntimeException unavailable){
-          b.main.post(()->{if(b.screen==this && currentArt==image){glass.album=glass.stage=null;glass.refresh();}});
-        }
+          // The neutral fallback is already visible if decoding fails or the cover is released.
+        }finally{if(input!=null && input!=image)input.recycle();}
       });
     }
     syncMotion();
@@ -596,11 +610,22 @@ final class Deck extends FrameLayout {
     while (lo<hi) { int mid=(lo+hi)>>>1; if (b.lines.get(mid).timeMs<=p+150) lo=mid+1; else hi=mid; }
     boolean resume = manualScroll>0 && android.os.SystemClock.elapsedRealtime()>=manualScroll;
     if (lo-1!=lastLine || resume) {
-      boolean advance=lastLine>=0 && lo-1==lastLine+1 && !resume;
-      lastLine=lo-1;lyrics.notifyDataSetChanged();
+      int old=lastLine;
+      boolean advance=old>=0 && lo-1==old+1 && !resume;
+      lastLine=lo-1;
+      // New rows, resizing and tab changes set -2. A clock tick only changes two highlights.
+      if(old==-2 || lyricList.getCount()!=b.lines.size())lyrics.notifyDataSetChanged();
+      else if(old!=lastLine){
+        refreshLyricRow(old);refreshLyricRow(lastLine);
+      }
       if(resume)manualScroll=0;
       centerLyric(advance);
     }
+  }
+  private void refreshLyricRow(int index){
+    if(index<0 || index>=b.lines.size())return;
+    View row=lyricList.getChildAt(index-lyricList.getFirstVisiblePosition());
+    if(row instanceof TextView)bindLyric((TextView)row,index);
   }
   int lyricGravity(){return full && !pairedLyrics?Gravity.CENTER_HORIZONTAL:Gravity.START;}
   int lyricPoints(boolean active){
@@ -678,10 +703,8 @@ final class Deck extends FrameLayout {
   }
   void diagnostics() {
     DriveMenu options=new DriveMenu(this,"车机连接状态");
-    options.item(b.standardMode()?"切换到车机联动":"切换到标准安卓播放","切换   ›",false,b::toggleCarMode);
     String version=NativeSettings.versions(host).split("\n")[0]+"    "+(b.standardMode()?"标准安卓播放":"车机联动");
     TextView report=options.note(version+"\n"+b.playbackReport());
-    options.item("底栏高度","调整   ›",false,this::adjustDock);
     options.note(EventLog.recent());options.show();
     b.inspectSource(owner->{
       if(menu==options && options.isShowing())report.setText(version+"    本次查询 "+owner+"\n"+b.playbackReport());

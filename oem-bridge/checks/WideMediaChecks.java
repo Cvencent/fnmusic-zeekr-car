@@ -106,6 +106,7 @@ final class WideMediaChecks {
         && b.title.equals(t.center.title) && t.center.answer.contains(b.title) && t.center.lyric.contains("测试字幕 B"));
     long position=b.position();
     t.expect("EVA playback advances",()->wide() && SONGS[1].equals(b.title) && b.playing() && b.position()>position+750);
+    t.expect("EVA retains active stock controls",()->wide() && !d.cockpit.disabled && d.cockpit.readyForVoice());
   }
 
   private Entry queueButton(Page p){
@@ -159,7 +160,7 @@ final class WideMediaChecks {
         Entry first=OriginalUiChecks.row(p,SONGS[0]);
         t.result.append("pending rows=").append(seen).append(" age=").append(age)
             .append(" ready=").append(n.ready()).append(" active=").append(c.active).append(" small=").append(c.small)
-            .append(" focus=").append(d.host.hasWindowFocus()).append(" foreground=").append(b.overlay.foreground)
+            .append(" focus=").append(d.host.hasWindowFocus()).append(" foreground=").append(b.foreground)
             .append(" manual=").append(c.manual).append(" disabled=").append(c.disabled).append(" returning=").append(c.returning)
             .append(" goal=").append(c.goal).append(" leaving=").append(c.leaving).append(" using=").append(n.usingRows())
             .append(" matchArtist=").append(first!=null && first.sub().equals(b.artist)).append(" dirty=").append(field(n,"dirty"))

@@ -150,8 +150,12 @@ final class AlbumSleeve extends FrameLayout {
     return hues;
   }
   // Downsample before applying two short box filters. Never blur a full-size texture per frame.
-  static Bitmap ambient(Bitmap src){
-    float ratio=80f/Math.max(src.getWidth(),src.getHeight());
+  static Bitmap ambient(Bitmap src){return blur(src,80);}
+  // Keep the cover recognizable after a wide CENTER_CROP. Use a smaller kernel than the menu blur.
+  static Bitmap backdrop(Bitmap src){return blur(src,320);}
+  private static Bitmap blur(Bitmap src,int edge){
+    int radius=edge==320?1:3,span=radius*2+1;
+    float ratio=(float)edge/Math.max(src.getWidth(),src.getHeight());
     int w=Math.max(1,Math.round(src.getWidth()*ratio)),h=Math.max(1,Math.round(src.getHeight()*ratio));
     Bitmap small=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
     new Canvas(small).drawBitmap(src,null,new Rect(0,0,w,h),new Paint(Paint.FILTER_BITMAP_FLAG));
@@ -159,10 +163,10 @@ final class AlbumSleeve extends FrameLayout {
     for(int pass=0;pass<4;pass++){
       for(int i=0;i<h;i++)for(int j=0;j<w;j++){
         int red=0,green=0,blue=0;
-        for(int k=-3;k<=3;k++){
+        for(int k=-radius;k<=radius;k++){
           int color=a[i*w+Math.max(0,Math.min(w-1,j+k))];red+=Color.red(color);green+=Color.green(color);blue+=Color.blue(color);
         }
-        b[j*h+i]=Color.rgb(red/7,green/7,blue/7);
+        b[j*h+i]=Color.rgb(red/span,green/span,blue/span);
       }
       int[] t=a;a=b;b=t;int swap=w;w=h;h=swap;
     }

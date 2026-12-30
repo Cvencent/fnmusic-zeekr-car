@@ -166,8 +166,8 @@ def build_shell(work, apktool, official):
     # Draw Android controls while the Flutter surface is warming up on cold start.
     delegate = decoded / 'smali_classes2/io/flutter/embedding/android/FlutterActivityAndFragmentDelegate.smali'
     patch(delegate, '    invoke-direct {p0, p1}, Lio/flutter/embedding/android/FlutterActivityAndFragmentDelegate;->delayFirstAndroidViewDraw(Lio/flutter/embedding/android/FlutterView;)V', '    nop    # draw the native pane immediately')
-    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113026')
-    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.8')
+    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113027')
+    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.9')
     # Reflow stock pages at a readable size without scaling Android's window or input events.
     flutter = delegate.with_name('FlutterView.smali')
     ratio = '    iput v1, v0, Lio/flutter/embedding/engine/renderer/FlutterRenderer$ViewportMetrics;->devicePixelRatio:F'
@@ -214,6 +214,10 @@ def build_shell(work, apktool, official):
     patch(audio_smali, destroy, destroy + '\n    invoke-static {p0}, Lcom/cvencent/fnmusic/zeekr/oem/OemBridge;->release(Ljava/lang/Object;)V')
     manifest = decoded / "AndroidManifest.xml"
     text = manifest.read_text(encoding="utf-8")
+    # The head unit renders the lyric overlay through its media center.
+    text = text.replace('<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>', '')
+    if 'android.permission.SYSTEM_ALERT_WINDOW' in text:
+        raise SystemExit('Unexpected overlay permission declaration')
     for screen in ('SplashActivity', 'MainActivity'):
         activity = app_smali.with_name(screen + '.smali')
         # Both Android hosts request portrait at runtime, including via the Flutter plugin.

@@ -29,7 +29,7 @@ final class NativeQueue {
   boolean usingRows(){return !nativeRows.isEmpty() && b.queue==nativeRows;}
   boolean ready(){
     Deck d=b.screen;
-    if(d==null || d.cockpit==null || !d.host.hasWindowFocus() || !b.overlay.foreground)return false;
+    if(d==null || d.cockpit==null || !d.host.hasWindowFocus() || !b.foreground)return false;
     Cockpit c=d.cockpit;
     return c.active && !c.manual && !c.disabled && !c.small && !c.returning && c.goal==0 && c.leaving==0 && c.isAttachedToWindow();
   }
@@ -132,7 +132,7 @@ final class NativeQueue {
     final Set<List<String>> songs=new HashSet<>();
     int first;
     float offset;
-    long last,completeAt,fastUntil;
+    long last,observedAt,completeAt,fastUntil;
     Visit(List<?> identity){this.identity=identity;}
     boolean append(List<Entry> rows,float position,int expected,boolean end){
       int start=first;
@@ -186,7 +186,13 @@ final class NativeQueue {
     // visit to the actual sheet, list and track, even on a frame without rows.
     List<?> identity=Arrays.asList(b.screen,b.id,b.title,b.artist,h.id,h.label,p.named("关闭").id,
         p.named("清空").id,p.named("对话框").id,p.songList.id,p.width,p.height);
-    if(visit!=null && (!visit.identity.equals(identity) || now-visit.last>3000 || (top && visit.offset>1)))visit=null;
+    // A slow drag can suppress tap actions for several seconds. Keep a bounded
+    // grace period only while the same sheet is still observed. The next usable
+    // frame must overlap the last accepted rows by both node ID and full label.
+    if(visit!=null && (!visit.identity.equals(identity) || now-visit.observedAt>3000
+        || now-visit.last>12000 || (top && visit.offset>1)))visit=null;
+    if(visit!=null)visit.observedAt=now;
+
     ArrayList<Entry> rows=new ArrayList<>();
     ArrayList<String> visible=new ArrayList<>();
     boolean missingTap=false;
@@ -212,7 +218,7 @@ final class NativeQueue {
     if(visit==null && top)visit=new Visit(identity);
     if(visit==null)return;
     if(visit.seen.isEmpty() || visit.offset!=p.listOffset)visit.fastUntil=now+1200;
-    visit.last=now;
+    visit.observedAt=visit.last=now;
     if(!visit.append(rows,p.listOffset,expected,end)){visit=null;return;}
     if(!end || visit.seen.size()!=expected){
       visit.completeAt=0;

@@ -48,7 +48,7 @@ final class NetworkResume extends ConnectivityManager.NetworkCallback {
       if(interrupted)bridge.main.postDelayed(retry,1500);
     }
   }
-  private boolean enabled(){return bridge.overlay.prefs.getBoolean("resumeNetwork",true);}
+  private boolean enabled(){return bridge.prefs.getBoolean("resumeNetwork",true);}
   void state(PlaybackStateCompat state){
     if(track.isEmpty())return;
     int s=state==null?STATE_NONE:state.getState();

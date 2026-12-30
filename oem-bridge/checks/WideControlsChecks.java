@@ -42,15 +42,22 @@ final class WideControlsChecks {
         && b.playbackReport().contains("其他音源") && !b.playing());
     t.center.owner="com.trim.music";
     t.expect("manual transfer refreshed paused card",()->t.center.selectedCards==1 && t.center.requests==1 && !b.playing());
+    // The Binder status changes before the asynchronous loss callback reaches the player.
+    int[] serial=new int[1];
+    t.runOnMainSync(()->serial[0]=b.playGeneration());
     t.center.other();
-    t.expect("user selected another app",()->b.playbackReport().contains("切换到其他"));
+    t.expect("user selected another app",()->b.playGeneration()!=serial[0] && !b.playing() && !b.loading() && b.playbackReport().contains("切换到其他"));
     t.center.keepOther=false;
     String title="暮色公路".equals(b.title)?"海岸线":"暮色公路";
+    t.runOnMainSync(()->serial[0]=b.playGeneration());
     flutter(title,p->track(p,title));
+    t.expect("stock tap observed",()->b.playGeneration()!=serial[0]);
+    t.expect("stock tap selected FN",()->t.center.requests==2 && "com.trim.music".equals(t.center.owner));
     t.expect("stock tap reclaims source",()->b.playing() && title.equals(b.title) && b.position()>1000 && t.center.requests==2
         && title.equals(t.center.title) && b.playbackReport().contains("当前音源为飞牛"));
+    t.runOnMainSync(()->serial[0]=b.playGeneration());
     t.center.other();
-    t.expect("takeover pauses real playback",()->!b.playing() && !b.loading() && b.playbackReport().contains("切换到其他"));
+    t.expect("takeover pauses real playback",()->b.playGeneration()!=serial[0] && !b.playing() && !b.loading() && b.playbackReport().contains("切换到其他"));
     rail("更多");menu("大按钮布局");
     String next=title.equals("暮色公路")?"海岸线":"暮色公路";
     t.expect("large home target",()->{
@@ -61,8 +68,16 @@ final class WideControlsChecks {
     t.expect("large tap reclaims source",()->b.playing() && next.equals(b.title) && b.position()>1000 && t.center.requests==3
         && next.equals(t.center.title) && b.playbackReport().contains("当前音源为飞牛"));
     t.runOnMainSync(()->{d.diagnostics();t.result.append(b.playbackReport()).append('\n');});
-    t.expect("diagnostic details visible",()->d.menu!=null && d.menu.isShowing() && d.menu.rows.getChildCount()>=2
-        && ((android.widget.TextView)d.menu.rows.getChildAt(1)).getText().toString().contains("本次查询 飞牛"));
+    t.expect("diagnostic details visible",()->{
+      if(d.menu==null || !d.menu.isShowing() || d.menu.rows.getChildCount()<2)return false;
+      boolean confirmed=false;
+      for(int i=0;i<d.menu.rows.getChildCount();i++){
+        View row=d.menu.rows.getChildAt(i);
+        if(!(row instanceof android.widget.TextView) || row.isClickable())return false;
+        confirmed|=((android.widget.TextView)row).getText().toString().contains("本次查询 飞牛");
+      }
+      return confirmed;
+    });
     if(t.center.requests!=3 || !b.playing())throw new AssertionError("diagnosis changed playback");
     t.shot("source-diagnostics");
     t.runOnMainSync(()->{d.menu.dismiss();b.pausePlayback();});
@@ -249,9 +264,28 @@ final class WideControlsChecks {
     flutter("媒体库",p->p.home()?p.action("媒体库"):null);
     flutter("全部歌曲",p->p.library()?p.action("全部歌曲"):null);
     t.expect("fixture song list",()->page(p->!p.tabs() && track(p,"暮色公路")!=null && track(p,"海岸线")!=null));
-    SystemClock.sleep(450);
     String song="暮色公路".equals(b.title)?"海岸线":"暮色公路";
-    flutter(song,p->!p.tabs()?track(p,song):null);
+    // A route animation can expose a label before the row reaches its final position.
+    // Sample the same row twice and send one real tap, without retrying on failure.
+    Entry[] prior=new Entry[1];
+    long[] since=new long[1];
+    t.expect("stable Flutter row "+song,()->page(p->{
+      Entry row=p.tabs()?null:track(p,song);
+      if(row==null || !new Rect(0,0,p.width,p.height).contains(row.rect)){
+        prior[0]=null;return false;
+      }
+      Entry old=prior[0];
+      if(old==null || old.id!=row.id || !old.label.equals(row.label) || !old.rect.equals(row.rect)){
+        prior[0]=row;since[0]=SystemClock.uptimeMillis();
+        t.result.append("song id=").append(row.id).append(" bounds=").append(row.rect.toShortString())
+            .append(" viewport=").append(p.width).append('x').append(p.height).append('\n');
+        return false;
+      }
+      return SystemClock.uptimeMillis()-since[0]>=450
+          && target(MusicSurface.find(d.flutter),row.rect.centerX(),row.rect.centerY());
+    }));
+    t.result.append("single screen tap ").append(point[0]).append(',').append(point[1]).append('\n');
+    tap();
     playing(song);
     flutter("暂停",p->mini(p,"暂停"));paused(song);
     flutter("播放",p->mini(p,"播放"));playing(song);

@@ -517,7 +517,7 @@ public final class CarMediaLink implements AutoCloseable {
   // A transferred PlaybackInfo handle is never a client, token or queue capability.
   static boolean displayField(int field){
     switch(field){
-      case 2:case 3:case 4:case 7:case 9:case 11:case 12:case 16:case 25:case 26:case 27:case 42:case 44:return true;
+      case 2:case 3:case 4:case 7:case 9:case 11:case 12:case 16:case 24:case 25:case 26:case 27:case 37:case 42:case 44:return true;
       case 5:case 6:case 14:case 35:case 38:case 54:return true; // translated lyric fields
       default:return false;
     }
@@ -603,25 +603,30 @@ public final class CarMediaLink implements AutoCloseable {
     CarQueue lastCardQueue;
     // Only the worker touches this flag. Repeated progress must not move the deadline.
     private boolean lyricPending;
-    private long nextLiveSnapshot;
+    private long nextLiveSnapshot, nextMixedSnapshot;
     private final Runnable lyricFallback=this::flushLyrics;
+    // Some hosts send a rolling, timestamped excerpt as if it were a replacement LRC.
+    // A shorter excerpt entirely behind the playhead does not add a future cue.
+    private boolean excerpt(Info card){
+      int n=card.lines.size();
+      return card.live || (lastCard!=null && !lastCard.live && n>0 && n<lastCard.lines.size()
+          && card.lines.get(n-1).timeMs<=card.position);
+    }
     private void flushLyrics(){
       lyricPending=false;
       if(!current() || !ready || lost || !claimed || !sent)return;
       Info data=latest,read=lastLyricRead;
-      if(!data.sameTrackFields(lastCard) || lastCardQueue!=queue || data.lrc.equals(lastCard.lrc))return;
-      // A dashboard pull does not refresh a second, snapshot-only lyrics window.
-      // Keep a stable binder and coalesce live updates even in mixed-reader mode.
-      boolean pulled=read!=null && read.id.equals(data.id) && read.lrc.equals(data.lrc);
-      if(pulled && !data.live)lastCard=data;
-      else if(data.live && SystemClock.elapsedRealtime()<nextLiveSnapshot){
-        // Snapshot-only consumers still get the latest accumulated timeline.
-        lyricPending=worker.postDelayed(lyricFallback,Math.max(1,nextLiveSnapshot-SystemClock.elapsedRealtime()));
-      }else{
-        // Coalesce bursts, but never leave a snapshot-only dashboard several lines behind.
-        nextLiveSnapshot=data.live?SystemClock.elapsedRealtime()+(pulled?2400:650):0;
-        publish(false,true);
+      if(!excerpt(data) || !data.sameTrackFields(lastCard) || lastCardQueue!=queue || data.lrc.equals(lastCard.lrc))return;
+      // A clock reader and a snapshot window can coexist. A pull only changes
+      // the live fallback cadence, never the record of accepted cards.
+      boolean pulled=read!=null && read.live==data.live && read.id.equals(data.id) && read.lrc.equals(data.lrc);
+      if(pulled && !data.live)return; // Keep the complete snapshot instead of replacing it with history.
+      long remaining=(pulled?nextMixedSnapshot:nextLiveSnapshot)-SystemClock.elapsedRealtime();
+      if(remaining>0){
+        // Recheck in case the clock reader stops while another window stays open.
+        lyricPending=worker.postDelayed(lyricFallback,Math.min(6000,remaining));return;
       }
+      publish(false,data);
     }
     boolean refreshQueue;
     volatile int startGeneration;
@@ -1130,23 +1135,28 @@ public final class CarMediaLink implements AutoCloseable {
         clockFailed=true;
       }finally{scheduleClock(now,position,SystemClock.elapsedRealtime()-started);}
     }
-    void publish(boolean select){publish(select,false);}
-    void publish(boolean select,boolean flushLyrics) {
+    void publish(boolean select){publish(select,null);}
+    void publish(boolean select,Info liveFallback) {
       if(lost || !current() || !ready || (select && !claim(false)))return;
       if(!canPublish())return;
       try {
         Info card=latest;
         CarQueue snapshot=queue;
-        if(lastCard==null || !card.id.equals(lastCard.id) || !card.live){
-          if(lyricPending && nextLiveSnapshot!=0){worker.removeCallbacks(lyricFallback);lyricPending=false;}
-          nextLiveSnapshot=0;
+        // An intervening update owns its own publication, even if its text matches.
+        if(liveFallback!=null && (card!=liveFallback || snapshot!=lastCardQueue))return;
+        boolean newTrack=lastCard==null || !card.id.equals(lastCard.id) || card.activeId!=lastCard.activeId;
+        boolean rolling=excerpt(card);
+        if(newTrack || !rolling){
+          if(lyricPending){worker.removeCallbacks(lyricFallback);lyricPending=false;}
+          nextLiveSnapshot=nextMixedSnapshot=0;
+          lastLyricRead=null;
         }
         if(sent && !refreshQueue && lastCardQueue==snapshot && card.sameTrackFields(lastCard)){
           // A dashboard pull of live text does not refresh the system lyric
           // window's cached copy. Notify it once when the full timeline arrives.
           boolean fullArrived=lastCard.live && !card.live && !card.lrc.isEmpty();
           if(!fullArrived && card.lrc.equals(lastCard.lrc)){publishQueue();clock();return;}
-          if(!fullArrived && !flushLyrics && !lastCard.lrc.isEmpty() && !card.lrc.isEmpty()){
+          if(rolling && liveFallback==null && !lastCard.lrc.isEmpty() && !card.lrc.isEmpty()){
             clock();
             if(!lyricPending)lyricPending=worker.postDelayed(lyricFallback,320);
             return;
@@ -1159,6 +1169,11 @@ public final class CarMediaLink implements AutoCloseable {
         }
         if(lost || !current())return;
         if(confirmedOwner && grant==grantEpoch){selectedPushes++;lastRefreshGrant=grant;}
+        if(card.live){
+          long acceptedAt=SystemClock.elapsedRealtime();
+          nextMixedSnapshot=acceptedAt+18000;
+          if(liveFallback!=null)nextLiveSnapshot=acceptedAt+6000;
+        }
         lastCard=card;lastCardQueue=snapshot;pushes++;
         if(!sent){sent=true;status("车机已接收播放信息 · 卡片显示待确认");}
       }catch(Exception e){

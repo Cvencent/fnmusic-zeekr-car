@@ -67,6 +67,24 @@ final class PlayerChecks {
     tap(t,d,0);
     Bitmap red=solid(0xffee2030),blue=solid(0xff1845ef);
     try {
+      Bitmap bands=Bitmap.createBitmap(192,128,Bitmap.Config.ARGB_8888);
+      bands.eraseColor(Color.RED);
+      android.graphics.Paint brush=new android.graphics.Paint();brush.setColor(Color.BLUE);
+      new android.graphics.Canvas(bands).drawRect(96,0,192,128,brush);
+      paint(t,d,bands);
+      Bitmap photo=d.glass.artwork;
+      int w=photo.getWidth(),y=photo.getHeight()/2;
+      require(Math.abs(w*2-photo.getHeight()*3)<=2 && Color.red(photo.getPixel(w/4,y))>230
+          && Color.blue(photo.getPixel(3*w/4,y))>230,"cover composition lost");
+      int seam=photo.getPixel(w/2,y);
+      require(Color.red(seam)>30 && Color.blue(seam)>30,"cover edge not softened");
+      main(t,()->{
+        String saved=d.b.liveLine;
+        try{d.b.liveLine="字幕甲";d.render();d.b.liveLine="字幕乙";d.render();}
+        finally{d.b.liveLine=saved;d.render();}
+      });
+      d.b.io.submit(()->{}).get(10,TimeUnit.SECONDS);
+      main(t,()->require(d.backdrop.getTag()==photo,"caption rebuilt backdrop"));
       paint(t,d,red);
       int warm=highlight(d.glass.stage);
       require(Color.red(warm)>Color.blue(warm)+20,"red cover missing warm light");
@@ -255,17 +273,24 @@ final class PlayerChecks {
     return light;
   }
   private static void fallback(Deck d){
-    require(d.glass.stage==null && d.glass.album==null && d.glass.fallback!=null && d.backdrop.getTag()==d.glass.fallback,"stale background without art");
+    require(d.glass.stage==null && d.glass.album==null && d.glass.artwork==null && d.glass.fallback!=null
+        && d.backdrop.getTag()==d.glass.fallback && !(d.backdrop.getDrawable() instanceof android.graphics.drawable.TransitionDrawable),"stale background without art");
   }
   private static void paint(DriveChecks t,Deck d,Bitmap... images)throws Exception{
     Bitmap last=images[images.length-1];
-    main(t,()->{for(Bitmap image:images){d.b.art=image;d.render();}});
+    main(t,()->{for(Bitmap image:images){
+      boolean changed=d.currentArt!=image;
+      d.b.art=image;d.render();
+      if(changed)fallback(d);
+    }});
     // The bridge's single IO executor posts completion to the main queue before this barrier.
     d.b.io.submit(()->{}).get(10,TimeUnit.SECONDS);
     main(t,()->{
       require(d.b.art==last && d.currentArt==last,"wrong cover");
       if(last==null)fallback(d);
-      else require(d.glass.stage!=null && d.backdrop.getTag()==d.glass.stage && d.backdrop.isShown(),"missing stage");
+      else require(d.glass.stage!=null && d.glass.artwork!=null && d.backdrop.getTag()==d.glass.artwork
+          && d.backdrop.getScaleType()==android.widget.ImageView.ScaleType.CENTER_CROP && d.backdrop.isShown()
+          && d.backdrop.getWidth()==d.getWidth() && d.backdrop.getHeight()==d.getHeight(),"missing full cover");
     });
   }
   private static void main(DriveChecks t,Runnable r)throws Exception{

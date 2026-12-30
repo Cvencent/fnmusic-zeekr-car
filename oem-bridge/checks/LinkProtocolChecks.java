@@ -215,7 +215,7 @@ public final class LinkProtocolChecks {
     ui.enabled=false;
     check(!CarMediaLink.displayGroup(app.uid,pair,"test.home"),"disabled shared package");
     for(int field=0;field<=55;field++){
-      boolean allowed=java.util.Arrays.asList(2,3,4,5,6,7,9,11,12,14,16,25,26,27,35,38,42,44,54).contains(field);
+      boolean allowed=java.util.Arrays.asList(2,3,4,5,6,7,9,11,12,14,16,24,25,26,27,35,37,38,42,44,54).contains(field);
       check(CarMediaLink.displayField(field)==allowed,"display field "+field);
     }
     MockCenter center=new MockCenter();center.delayOwner=true;center.echoSelection=true;
@@ -241,19 +241,48 @@ public final class LinkProtocolChecks {
       await(()->center.lyric.endsWith("second"),"first live snapshot");
       client.update(song("[00:00.00]first\n[00:01.00]second\n[00:02.00]third"));
       SystemClock.sleep(1100);
-      check(center.published==cards+2 && center.text(12).endsWith("third"),"bounded snapshots and fresh handle");
+      check(center.published==cards+1 && center.text(12).endsWith("third"),"coalesced snapshot and fresh handle");
       check(starts.get()==1 && center.requests==2 && center.info==handle,"callback echo or repeated claim");
       check(!client.cardReport().contains("test-title") && !client.cardReport().contains("third"),"private report");
       center.readLyricsOnClock=true;
       client.update(song("[00:00.00]first\n[00:01.00]second\n[00:02.00]third\n[00:03.00]mixed"));
-      await(()->center.clockLyric.endsWith("mixed") && center.lyric.endsWith("mixed"),"clock and cached live readers");
-      check(center.published==cards+3 && center.info==handle,"duplicate mixed-reader card");
-      client.update(song("[00:00.00]first\n[00:01.00]second\n[00:02.00]third\n[00:03.00]future").liveLyrics(false));
-      await(()->center.published==cards+4 && center.lyric.endsWith("future"),"notify snapshot reader on full timeline");
+      await(()->center.clockLyric.endsWith("mixed"),"clock reader sees new live line");
+      for(int i=4;i<=7;i++){
+        String marker="live-"+i;
+        client.update(song("[00:00.00]first\n[00:0"+i+".00]"+marker));
+        await(()->center.clockLyric.endsWith(marker),"pull updated lyric "+i);
+        SystemClock.sleep(450);
+        check(center.published==cards+1 && center.info==handle,"unexpected live card refresh");
+      }
+      String same="[00:00.00]first\n[00:01.00]second";
+      client.update(song(same).liveLyrics(false));
+      await(()->center.published==cards+2 && same.equals(center.lyric),"full timeline matches last live snapshot");
+      String revised=same+"\n[00:02.00]third\n[00:03.00]future";
+      client.update(song(revised).liveLyrics(false));
+      check(revised.equals(center.text(12)),"pull revised timeline");
+      await(()->center.published==cards+3 && revised.equals(center.lyric),"revision reaches snapshot despite pull");
+      for(int i=1;i<=3;i++){
+        client.update(new CarMediaLink.Info("test-id","test-title","","",90000,i*1000,true,null,revised));
+        check(revised.equals(center.text(12)),"stable timeline during progress");
+      }
+      SystemClock.sleep(500);
+      check(center.published==cards+3 && center.info==handle,"progress duplicated timeline");
+      client.update(song("[00:03.00]pending"));
+      await(()->center.clockLyric.endsWith("pending"),"live fallback queued before switch");
+      String next="[00:00.00]next";
+      client.update(new CarMediaLink.Info("next-id","next-title","","",90000,0,true,null,next).liveLyrics(true));
+      await(()->center.published==cards+4 && next.equals(center.lyric),"new track snapshot");
+      String pulled=next+"\n[00:01.00]pulled";
+      client.update(new CarMediaLink.Info("next-id","next-title","","",90000,1000,true,null,pulled).liveLyrics(true));
+      await(()->pulled.equals(center.clockLyric),"new track clock pull");
+      SystemClock.sleep(500);
+      check(center.published==cards+4 && next.equals(center.lyric),"old callback or pulled line refreshed new card");
+      client.update(new CarMediaLink.Info("next-id","next-title","","",90000,1500,true,null,pulled));
+      await(()->center.published==cards+5 && pulled.equals(center.lyric),"full timeline identical to pulled line");
       center.other();
       client.update(song("[00:03.00]late"));
       SystemClock.sleep(400);
-      check(center.requests==2 && center.published==cards+4,"takeover respected");
+      check(center.requests==2 && center.published==cards+5,"takeover respected");
     }
     MockCenter unknown=new MockCenter();unknown.unknownOwner=true;unknown.echoSelection=true;
     try(CarMediaLink client=new CarMediaLink(ctx,controls,open,ignored->{})){

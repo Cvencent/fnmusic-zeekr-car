@@ -27,6 +27,7 @@ final class MusicSurface {
     Entry editor, scroll, horizontal, songList;
     float listOffset, listEnd;
     int editors, width, height;
+    int searchTop=-1; // Computed once per immutable semantics snapshot.
     Entry named(String text){for(Entry e:items) if(text.equals(e.label))return e;return null;}
     boolean has(String text){return named(text)!=null;}
     boolean tabs(){return has("首页") && has("媒体库") && has("设置");}
@@ -148,6 +149,9 @@ final class MusicSurface {
   }
   private int generation;
   boolean search(String q,java.util.function.BooleanSupplier valid,java.util.function.Consumer<Boolean> ready){
+    return search(q,valid,ready,null);
+  }
+  boolean search(String q,java.util.function.BooleanSupplier valid,java.util.function.Consumer<Boolean> ready,java.util.function.Consumer<Page> cleared){
     int request=++generation;
     try{
       Page p=snapshot();if(!p.search() || p.editor==null)return false;
@@ -157,13 +161,19 @@ final class MusicSurface {
       // connection may belong to the previous search, even with a new label.
       view.postDelayed(new Runnable(){
         int attempts;
+        // Re-enter even an identical manual query. Otherwise the editor can acknowledge
+        // a submission without triggering a new Flutter search or replacing old rows.
+        boolean clear=cleared!=null && !hasQuery(p,"");
         public void run(){
           if(request!=generation || !valid.getAsBoolean() || !view.isAttachedToWindow())return;
           try{
             Page page=snapshot();
             if(!page.search() || page.editor.id!=editor){ready.accept(false);return;}
             Object node=((Map<?,?>)read(provider,"flutterSemanticsTree")).get(editor);
-            if(node!=null && q.equals(read(node,"value"))){
+            if(clear && node!=null && Objects.toString(read(node,"value"),"").isEmpty()){
+              clear=false;attempts=0;cleared.accept(page);
+            }
+            if(!clear && node!=null && q.equals(read(node,"value"))){
               android.view.inputmethod.InputConnection input=view.onCreateInputConnection(new android.view.inputmethod.EditorInfo());
               if(input!=null){
                 android.view.inputmethod.ExtractedText text=input.getExtractedText(new android.view.inputmethod.ExtractedTextRequest(),0);
@@ -171,7 +181,7 @@ final class MusicSurface {
               }
             }else if(attempts%5==0){
               android.os.Bundle args=new android.os.Bundle();
-              args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,q);
+              args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,clear?"":q);
               provider.performAction(editor,AccessibilityNodeInfo.ACTION_SET_TEXT,args);
             }
             if(++attempts<24){view.postDelayed(this,90);return;}
@@ -184,13 +194,17 @@ final class MusicSurface {
   }
   boolean doAction(Entry entry,int action){
     if(entry==null||provider==null)return false;
+    try{return doAction(snapshot(),entry,action);}
+    catch(ReflectiveOperationException | RuntimeException unavailable){return false;}
+  }
+  // Only a snapshot taken in this same main-thread callback can be reused.
+  boolean doAction(Page fresh,Entry entry,int action){
+    if(entry==null || provider==null || fresh.editors>1)return false;
     try{
-      Page fresh=snapshot();
-      if(fresh.editors>1)return false;
       if(action==AccessibilityNodeInfo.ACTION_CLICK){
         for(Entry e:fresh.items)if(e.id==entry.id && e.tap() && e.label.equals(entry.label) && !e.edit && (entry.label.length()>0 || e.rect.equals(entry.rect)))return provider.performAction(e.id,action,null);
       }else if((fresh.scroll!=null && fresh.scroll.id==entry.id)||(fresh.horizontal!=null && fresh.horizontal.id==entry.id)||(fresh.songList!=null && fresh.songList.id==entry.id))return provider.performAction(entry.id,action,null);
-    }catch(ReflectiveOperationException|RuntimeException ignored){}
+    }catch(RuntimeException ignored){}
     return false;
   }
 }

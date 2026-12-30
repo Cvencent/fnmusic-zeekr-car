@@ -130,6 +130,10 @@ final class LoadingChecks {
         long corrected=b.position();
         t.result.append("delayed start display="+estimated+" corrected="+corrected+"\n");
         check(estimated-corrected<=350,"stale zero position ran ahead of playback");
+        b.state=new PlaybackStateCompat.Builder().setState(STATE_PLAYING,424,1f,now-1954).build();
+        long startup=b.position();
+        b.state=new PlaybackStateCompat.Builder().setState(STATE_BUFFERING,107,1f,now-1950).setBufferedPosition(107).build();
+        check(startup==424 && b.position()==107 && startup-b.position()<=350,"decoder correction amplified by display");
         b.state=new PlaybackStateCompat.Builder().setState(STATE_PLAYING,1470,1f,now-6128).build();
         check(b.position()>=1470 && b.position()<=1720,"unbuffered start ran ahead of decoder");
         b.state=new PlaybackStateCompat.Builder().setState(STATE_PLAYING,40000,1f,now-1900).build();

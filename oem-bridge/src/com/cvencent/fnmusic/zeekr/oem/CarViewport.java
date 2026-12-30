@@ -15,8 +15,9 @@ public final class CarViewport {
     // Keep the full login column and enough vertical space for the stock controls.
     // Recompute from the view on resize, never from previously adjusted metrics.
     // A wide home has a carousel above recent songs and a floating dock below.
-    // Leave room for both first rows. The driver's login pane is a narrow column.
-    float target = Math.min(width / 400f, height / (width > height ? 640f : 520f));
+    // The portrait host column needs room for the detail header, three complete
+    // track rows and the floating player, even before a session is connected.
+    float target = Math.min(width / 400f, height / (width > height ? 640f : 860f));
     return Math.max(system, Math.min(4f, target));
   }
 }

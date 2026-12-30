@@ -25,7 +25,7 @@ final class Cockpit extends FrameLayout {
     title=title.trim();artist=artist.trim();
     if(title.isEmpty() || artist.isEmpty() || title.contains("\n") || artist.contains("\n") ||
         artist.matches("(?i)未知(歌手|艺术家)?|unknown( artist)?|<unknown>|-"))return "";
-    return title+"\n"+artist;
+    return "track/"+title+"\n"+artist;
   }
   static String rowCoverKey(Entry e){
     String[] lines=songKey(e).split("\n",3);
@@ -46,6 +46,8 @@ final class Cockpit extends FrameLayout {
   final View[] nav=new View[4];
   final Map<TextView,Entry> displayed=new HashMap<>();
   final Map<TextView,FrameLayout> artSlots=new HashMap<>();
+  private final Set<TextView> albumRows=new HashSet<>();
+  final Map<TextView,Entry> categoryArt=new LinkedHashMap<>();
   final ImageView liveCover;
   final PlayingMark playingMark;
   final class PlayingMark extends View {
@@ -65,6 +67,10 @@ final class Cockpit extends FrameLayout {
   final EditText query;
   final LinearLayout searchBar;
   String submitted="",pendingPlay="";
+  final SearchState searchState=new SearchState();
+  void resetSearch(){
+    cancelDismiss();searchState.clear();submitted=queuedQuery="";fingerprint="";
+  }
   int restoreSteps,restoreMode,restorePhase;
   boolean fromSets;
   String firstLabel="";
@@ -98,7 +104,7 @@ final class Cockpit extends FrameLayout {
     String label=queuedLabel,q=queuedQuery;boolean act=queuedTap;
     discardPreview();
     if(mode==SEARCH){
-      if(!q.isEmpty()){query.setText(q);post(()->{if(mode==SEARCH && goal==0 && query.getText().toString().equals(q))submit();});}
+      if(!q.isEmpty()){int serial=editSerial;post(()->{if(serial==editSerial && mode==SEARCH && goal==0 && q.equals(query.getText().toString().trim()))submit();});}
       else {focusSearch();postDelayed(()->focusSearch(),400);postDelayed(()->focusSearch(),950);}
     }else if(act){
       Entry match=null;
@@ -123,6 +129,7 @@ final class Cockpit extends FrameLayout {
   }
   Page current=new Page();
   String fingerprint="", requested="", detail="", count="";
+  private String detailCoverKey="",albumArtist="";
   Bitmap detailArt;
   FrameLayout detailSlot;
   final Runnable watch=new Runnable(){public void run(){
@@ -176,11 +183,20 @@ final class Cockpit extends FrameLayout {
     bar.addView(d.button("歌词",v->open(1)),d.fixed(92,56));bar.addView(d.button("队列",v->open(2)),d.fixed(92,56));
     searchBar=d.row();query=new EditText(new android.view.ContextThemeWrapper(getContext(),android.R.style.Theme_Material_NoActionBar));
     query.setOnTouchListener((v,event)->{if(event.getActionMasked()==MotionEvent.ACTION_DOWN)cancelDismiss();return false;});
+    query.addTextChangedListener(new android.text.TextWatcher(){
+      public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+      public void onTextChanged(CharSequence s,int start,int before,int count){}
+      public void afterTextChanged(android.text.Editable text){
+        if(searchState.term.isEmpty() || searchState.term.equals(text.toString().trim()))return;
+        resetSearch();
+        redrawSearch();
+      }
+    });
     query.setSingleLine(true);query.setHint("搜索歌曲、歌手或歌单");query.setTextColor(INK);query.setHintTextColor(DIM);query.setBackground(d.glass.surface(28,false));query.setPadding(d.dp(20),0,d.dp(16),0);
     query.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH|android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
     query.setOnEditorActionListener((v,id,event)->{if(id==3 || (event!=null && event.getKeyCode()==66 && event.getAction()==0)){submit();return true;}return false;});
     searchBar.addView(query,d.weight());searchBar.addView(d.button("清空",v->{cancelDismiss();query.setText("");query.requestFocus();keyboard(true);}),d.fixed(75,54));
-    searchBar.addView(action("搜索",v->submit(),true),d.fixed(105,54));searchBar.addView(d.button("语音点歌",v->Picker.voice(d.host)),d.fixed(126,54));
+    searchBar.addView(action("搜索",v->submit(),true),d.fixed(105,54));
     setVisibility(GONE);
   }
   void start(){d.root.post(watch);}
@@ -235,7 +251,6 @@ final class Cockpit extends FrameLayout {
     menu.item("车机连接状态","查看   ›",false,d::diagnostics);
     menu.item("飞牛设置","缓存与版本   ›",false,()->NativeSettings.open(this));
     menu.item("底栏高度",(d.dockPercent==0?"系统":d.dockPercent+"%")+"   ›",false,d::adjustDock);
-    menu.item("悬浮歌词",d.b.overlay.label()+"   ›",false,()->d.b.overlay.settings(d));
     menu.item("显示与歌词","调整   ›",false,d::displayOptions);
     menu.item(d.widePreferred?"大按钮布局":"原版横屏布局","切换   ›",false,()->d.switchLayout(!d.widePreferred));
     if(!d.widePreferred)menu.item("飞牛原版页面","全宽打开   ›",false,this::nativePage);
@@ -278,7 +293,7 @@ final class Cockpit extends FrameLayout {
     coverRechecks=0;
     if(covers!=null)covers.cancel();
     detailSlot=null;if(mode!=DETAIL)detailArt=null;
-    displayed.clear();artSlots.clear();panorama=null;
+    displayed.clear();artSlots.clear();albumRows.clear();categoryArt.clear();panorama=null;
     if(playingMark.getParent()!=null)((ViewGroup)playingMark.getParent()).removeView(playingMark);
     if(liveCover.getParent()!=null)((ViewGroup)liveCover.getParent()).removeView(liveCover);
     liveCover.animate().cancel();liveCover.setTag(null);liveCover.setImageDrawable(null);
@@ -287,8 +302,21 @@ final class Cockpit extends FrameLayout {
     if(song==null)return;
     boolean ready=!d.b.title.isEmpty();
     TextView activeName=null;int matches=0;
+    // Artist play-all can omit ALBUM. Only use the exact artist shown by the
+    // album header in that case, and never guess between two same-title rows.
+    TextView albumMatch=null;
+    if(ready && !albumRows.isEmpty() && (d.b.album.isEmpty()
+        ? !albumArtist.isEmpty() && albumArtist.equals(d.b.artist)
+        : d.b.album.equals(detail.isEmpty()?requested:detail))){
+      for(TextView name:albumRows)if(d.b.title.contentEquals(name.getText())){
+        if(albumMatch!=null){albumMatch=null;break;}
+        albumMatch=name;
+      }
+    }
     for(Map.Entry<TextView,Entry> row:displayed.entrySet()){
-      Entry e=row.getValue();boolean highlight=ready && d.b.title.equals(e.title()) && (d.b.artist.isEmpty()||e.sub().contains(d.b.artist));
+      Entry e=row.getValue();
+      boolean highlight=albumRows.contains(row.getKey())?albumMatch==row.getKey():
+          ready && d.b.title.equals(e.title()) && (d.b.artist.isEmpty() || e.sub().contains(d.b.artist));
       if(mode==SEARCH && artSlots.containsKey(row.getKey())){
         View cell=(View)artSlots.get(row.getKey()).getParent();
         if(cell!=null && cell.isSelected()!=highlight){
@@ -310,7 +338,7 @@ final class Cockpit extends FrameLayout {
     if(currentArt==null || currentArt.isRecycled())currentArt=matchedCover(d.b.title,d.b.artist);
     // A captured row already owns its image. Only fill an empty sleeve for an exact match.
     if(slot!=null && (currentArt==null || slot.getTag() instanceof Bitmap ||
-        !coverKey(d.b.title,d.b.artist).equals(slot.getTag())))slot=null;
+        !coverKey(d.b.title,d.b.artist).equals(mode==SEARCH?rowCoverKey(displayed.get(activeName)):slot.getTag())))slot=null;
     if(liveCover.getParent()!=slot){
       if(liveCover.getParent()!=null)((ViewGroup)liveCover.getParent()).removeView(liveCover);
       if(slot!=null)slot.addView(liveCover,d.fill());
@@ -348,7 +376,7 @@ final class Cockpit extends FrameLayout {
       if(dest==SEARCH && !d.b.searching()){query.requestFocus();keyboard(true);}
       return;
     }
-    cancelDismiss();if(mode==SEARCH || preview==SEARCH)keyboard(false);
+    cancelDismiss();if(mode==SEARCH || preview==SEARCH){resetSearch();keyboard(false);}
     discardPreview();goal=dest;steps=0;after=0;pendingPlay="";goalDeadline=SystemClock.uptimeMillis()+12000;
     selectTab(dest);previewTab(dest);navPending(true);schedule(0);
   }
@@ -363,14 +391,25 @@ final class Cockpit extends FrameLayout {
     pendingPlay="";d.b.cancelVoice();d.b.cancelStart();
     if(preview!=0 && goal!=0){if(e!=null && !e.label.isEmpty()){queuedLabel=e.label;queuedTap=true;}return false;}
     if(e==null)return false;
+    if(mode==SEARCH){
+      if(searchTab(e)){chooseCategory(SearchState.category(e.label));return true;}
+      if(searchState.status!=SearchState.Status.RESULTS || !searchCategory().equals(searchState.target()) || !coverPage(current))return false;
+      if(!"单曲".equals(searchCategory())){
+        Page fresh=searchPageFor(e,searchState.request());
+        if(fresh==null)return false;
+        requested=e.title();detailCoverKey=imageKey(e);return dispatchTap(e,false,fresh);
+      }
+    }
     Entry roam=mode==HOME?current.action("漫游"):null;
-    boolean playRequest=(roam!=null && roam.id==e.id) || e.label.matches("播放|播放全部|随机|漫游") ||
+    boolean playRequest=mode==SEARCH || activeAlbumRow(current,e) || (roam!=null && roam.id==e.id) || e.label.matches("播放|播放全部|随机|漫游") ||
         (mode!=SETS && e.label.contains("\n") && !e.sub().matches("\\d+\\s*首.*") && !e.title().matches("单曲|歌曲|歌手|专辑|歌单|综合"));
     if(!playRequest)return dispatchTap(e,false);
-    int page=mode,serial=d.b.searchSerial;
+    int page=mode,serial=d.b.searchSerial,request=searchState.request();
     d.b.beforeTouchPlay(()->{
       if(!touchPageReady(page,serial)){d.b.toast("页面已变化，请重新选择");return;}
-      dispatchTap(e,true);
+      Page fresh=page==SEARCH?searchPageFor(e,request):null;
+      if(page==SEARCH && fresh==null){d.b.toast("页面已变化，请重新选择");return;}
+      dispatchTap(e,true,fresh);
     });
     return true;
   }
@@ -435,12 +474,15 @@ final class Cockpit extends FrameLayout {
     return false;
   }
   private int dispatchedGeneration=-1;
-  boolean dispatchTap(Entry e,boolean playRequest){
+  boolean dispatchTap(Entry e,boolean playRequest){return dispatchTap(e,playRequest,null);}
+  private boolean dispatchTap(Entry e,boolean playRequest,Page fresh){
     // A repeated source acknowledgement must not replay a successful Flutter tap.
     // Explicit new play requests have their own generation, even for the same row.
     int generation=d.b.playGeneration();
     if(playRequest && generation==dispatchedGeneration)return true;
-    if(!surface.doAction(e,AccessibilityNodeInfo.ACTION_CLICK)){goal=0;d.b.toast("页面已更新，请重新选择");fingerprint="";return false;}
+    boolean clicked=fresh==null?surface.doAction(e,AccessibilityNodeInfo.ACTION_CLICK)
+        :surface.doAction(fresh,e,AccessibilityNodeInfo.ACTION_CLICK);
+    if(!clicked){goal=0;d.b.toast("页面已更新，请重新选择");fingerprint="";return false;}
     if(playRequest){
       dispatchedGeneration=generation;
       if(d.b.nativeQueue!=null)d.b.nativeQueue.invalidate();
@@ -478,6 +520,19 @@ final class Cockpit extends FrameLayout {
     if(goal==SETS && p.library()){move(p.action("歌单"),next);return;}
     move(p.action(goal==HOME?"首页":"媒体库"),next);
   }
+  private boolean artistPage(Page p){
+    return !searchState.term.isEmpty() && "歌手".equals(searchCategory()) && !requested.isEmpty()
+        && p.editors==0 && p.has(requested) && p.has("歌曲") && p.has("专辑") && p.has("播放全部");
+  }
+  private void artistAlbums(){
+    try{
+      Page fresh=surface.snapshot();
+      if(!artistPage(fresh))return;
+      Entry albums=fresh.action("专辑");
+      if(albums!=null && albums.tap())surface.doAction(fresh,albums,AccessibilityNodeInfo.ACTION_CLICK);
+      nativePage();
+    }catch(ReflectiveOperationException | RuntimeException unavailable){nativePage();}
+  }
   int identify(Page p){
     if(p.editors>=2)return 0;
     if(p.search())return SEARCH;
@@ -485,6 +540,7 @@ final class Cockpit extends FrameLayout {
     if(p.home())return HOME;
     if(p.albums())return SETS;
     if(!p.tabs() && requested.equals("最近播放") && (p.has("最近播放") || p.has("批量选择") || !tracks(p).isEmpty()))return TRACKS;
+    if(!p.tabs() && artistPage(p))return DETAIL;
     if(!p.tabs() && p.has("播放") && p.has("随机") && (p.has("更多")||p.has("批量选择")||!requested.isEmpty()))return DETAIL;
     if(!p.tabs() && (p.has("全部歌曲")||p.has("最近播放")||p.has("收藏")||p.has("已下载")) && (p.has("排序")||p.has("批量选择")||!tracks(p).isEmpty()))return TRACKS;
     if(!p.tabs() && requested.matches("全部歌曲|最近播放|收藏|已下载") && p.back()!=null && !tracks(p).isEmpty())return TRACKS;
@@ -540,13 +596,38 @@ final class Cockpit extends FrameLayout {
       return;
     }
     unknownSince=0;
-    String key=next+"/"+p.key();
+    String key;
+    if(next==SEARCH && !searchState.term.isEmpty()){
+      SearchState.Frame frame=searchFrame(p);
+      boolean matches=surface.hasQuery(p,searchState.term);
+      SearchState.Status before=searchState.status;
+      searchState.observe(matches,frame,now);
+      if(submittedEdit==editSerial && matches && dismissInput==null &&
+          ((before==SearchState.Status.LOADING && searchState.status!=before) ||
+           (Build.VERSION.SDK_INT>=30 && getRootWindowInsets()!=null && getRootWindowInsets().isVisible(WindowInsets.Type.ime()))))
+        hideAfterSubmission(searchState.term,submittedEdit);
+      if(matches && !searchState.ready(frame,now).isEmpty() && switchCategory(p,frame,now))return;
+      // Keyboard, mini-player and progress labels do not change the result grid.
+      key=searchKey();
+      if(searchState.status==SearchState.Status.RESULTS){
+        key+="/"+frame.tabs+"/"+frame.rows+"/"+(p.scroll==null?"":p.scroll.id+"-"+p.scroll.actions);
+        fastUntil=0;
+      }
+    }else{
+      key=next+"/"+p.key();
+      // A single-line album row may arrive before the corresponding media callback.
+      if(next==DETAIL && "专辑".equals(searchCategory()))key+="/"+d.b.title;
+    }
     if(key.equals(fingerprint)&&active){
       // Flutter may finish its route animation or decode images without a
       // semantics change. Recheck missing sleeves using the settled bounds.
-      if(covers==null && coverRechecks>0 && now>=nextCoverCheck && isShown() && p.editors==0 && !p.has("对话框")){
-        --coverRechecks;nextCoverCheck=now+3200;
-        for(Map.Entry<TextView,Entry> row:displayed.entrySet()){
+      if(covers==null && coverRechecks>0 && now>=nextCoverCheck && isShown() && coverPage(p)){
+        --coverRechecks;nextCoverCheck=now+(mode==SEARCH?1200:2200);
+        // Flutter may still be fading from a loading glyph when the first crop
+        // succeeds. Check once after it settles, then retry only missing artwork.
+        if(mode==DETAIL && detailSlot!=null && !detail.isEmpty() && (detailArt==null || coverRechecks==3))
+          requestDetailCover(p,p.named(detail));
+        for(Map.Entry<TextView,Entry> row:(categoryArt.isEmpty()?displayed:categoryArt).entrySet()){
           FrameLayout slot=artSlots.get(row.getKey());Entry old=row.getValue();
           if(slot==null || !slot.isShown() || !(slot.getTag() instanceof String) || liveCover.getParent()==slot)continue;
           for(Entry item:p.items)if(item.id==old.id && item.label.equals(old.label) && item.tap() && !item.edit){
@@ -557,22 +638,25 @@ final class Cockpit extends FrameLayout {
       return;
     }
     boolean changed=mode!=next;
-    if(changed){fromSets=mode==SETS && next==DETAIL;firstLabel="";}
+    if(changed){fromSets=mode==SETS && next==DETAIL;firstLabel="";albumArtist="";}
     mode=next;active=true;fingerprint=key;
     if(mode!=DETAIL || changed)detailArt=null;
+    if(changed && mode==DETAIL && !searchState.term.isEmpty() && !detailCoverKey.isEmpty() && p.has(requested))
+      detailArt=listCovers.get(detailCoverKey);
+    if(mode!=DETAIL && mode!=SEARCH)detailCoverKey="";
     if(mode!=DETAIL && mode!=TRACKS){detail="";count="";}
     if(changed)clearHistory();
-    if(mode!=SEARCH && !submitted.isEmpty()){query.setText("");submitted="";}
-    if(mode==SEARCH && changed)submitted="";
+    if(mode!=SEARCH && mode!=DETAIL && mode!=TRACKS && (!searchState.term.isEmpty() || query.length()>0)){resetSearch();query.setText("");}
+    if(mode==SEARCH && changed && searchState.term.isEmpty())submitted="";
     if(mode==HOME||mode==LIB||mode==SETS)cached[mode]=p;
     drawPage(p);show();playState();
-    if(!artSlots.isEmpty() && mode!=SEARCH && Build.VERSION.SDK_INT>=26){
-      coverRechecks=2;nextCoverCheck=now+1800;
+    if((!artSlots.isEmpty() || (detailSlot!=null && detailArt==null)) && Build.VERSION.SDK_INT>=26){
+      coverRechecks=(mode==SEARCH || mode==DETAIL)?4:2;nextCoverCheck=now+850;
     }
     if(preview==mode)resolvePreview(p);else discardPreview();
   }
   void selectTab(int dest){
-    int selected=dest==DETAIL?SETS:dest==TRACKS?LIB:dest;
+    int selected=dest==DETAIL || dest==TRACKS?(!searchState.term.isEmpty()?SEARCH:dest==DETAIL?SETS:LIB):dest;
     if(selectedTab==selected)return;
     selectedTab=selected;
     for(int i=0;i<nav.length;i++){
@@ -582,6 +666,9 @@ final class Cockpit extends FrameLayout {
     }
   }
   void drawPage(Page p){
+    // EVA uses the host semantics even in stock landscape. The driver grid is
+    // hidden and may not have been measured yet. Don't build or crop it here.
+    if(d.originalWide())return;
     selectTab(mode);
     if(drawnMode!=mode){drawnMode=mode;d.glass.enter(content,12,210);}
     content.removeAllViews();clearGrid();
@@ -590,12 +677,13 @@ final class Cockpit extends FrameLayout {
         header.removeAllViews();header.addView(searchBar,line(54));
         post(()->focusSearch());postDelayed(()->focusSearch(),320);postDelayed(()->focusSearch(),850);
       }
-      font(query,20);for(int i=1;i<4;i++){TextView btn=(TextView)searchBar.getChildAt(i);font(btn,17);btn.setLayoutParams(box(i==1?68:i==2?96:118,52));}
+      font(query,20);for(int i=1;i<searchBar.getChildCount();i++){TextView btn=(TextView)searchBar.getChildAt(i);font(btn,17);btn.setLayoutParams(box(i==1?74:106,52));}
       results(p);return;
     }
     header.removeAllViews();
     if(mode>=DETAIL)header.addView(action("‹  返回",v->back(),false),box(96,52));
-    heading.setText(new String[]{"","首页","我的曲库","搜索","我的歌单","歌单详情","歌曲"}[mode]);
+    String detailHeading=!searchState.term.isEmpty() && !"单曲".equals(searchCategory())?searchCategory()+"详情":"歌单详情";
+    heading.setText(new String[]{"","首页","我的曲库","搜索","我的歌单",detailHeading,"歌曲"}[mode]);
     header.addView(heading,d.weight());
     heading.setPadding(mode>=DETAIL?u(20):0,0,0,0);
     if(mode==TRACKS && requested.equals("最近播放")){
@@ -609,11 +697,11 @@ final class Cockpit extends FrameLayout {
     invalidate();
   }
   void focusSearch(){
-    if((preview==0?mode:preview)!=SEARCH || !isShown() || !submitted.isEmpty() || !queuedQuery.isEmpty() || query.hasFocus() || d.b.searching())return;
+    if((preview==0?mode:preview)!=SEARCH || !isShown() || !searchState.term.isEmpty() || !submitted.isEmpty() || !queuedQuery.isEmpty() || query.hasFocus() || d.b.searching())return;
     query.requestFocus();keyboard(true);
   }
   private Runnable dismissInput;
-  private int editSerial;
+  private int editSerial,submittedEdit=-1;
   private void cancelDismiss(){
     editSerial++;
     if(dismissInput!=null){removeCallbacks(dismissInput);dismissInput=null;}
@@ -625,7 +713,11 @@ final class Cockpit extends FrameLayout {
     dismissInput=new Runnable(){
       int attempts;
       public void run(){
-        if(this!=dismissInput || serial!=editSerial || !isShown() || manual || mode!=SEARCH || !term.equals(query.getText().toString().trim()))return;
+        if(this!=dismissInput)return;
+        if(serial!=editSerial || !isShown() || manual || mode!=SEARCH || !term.equals(query.getText().toString().trim())){dismissInput=null;return;}
+        // Remove the input connection after the host accepts Search. A new user touch cancels dismissal.
+        searchBar.setFocusableInTouchMode(true);
+        if(!searchBar.isFocused())searchBar.requestFocus();
         keyboard(false);
         if(Build.VERSION.SDK_INT>=30 && getWindowInsetsController()!=null)getWindowInsetsController().hide(WindowInsets.Type.ime());
         if(++attempts<3)postDelayed(this,attempts==1?150:320);else dismissInput=null;
@@ -708,7 +800,7 @@ final class Cockpit extends FrameLayout {
   boolean musicVisible(){return isShown() || (d.originalWide() && d.flutter.isShown());}
   boolean readyForVoice(){return visiblePlayer() && d.host.hasWindowFocus();}
   private boolean visiblePlayer(){
-    return d.b.screen==d && d.b.overlay.foreground && isAttachedToWindow() && getWindowVisibility()==VISIBLE &&
+    return d.b.screen==d && d.b.foreground && isAttachedToWindow() && getWindowVisibility()==VISIBLE &&
         !d.host.isFinishing() && !d.host.isDestroyed() &&
         active && (!small || (d.originalWide() && d.original.isShown())) && !disabled && goal==0 && leaving==0;
   }
@@ -763,9 +855,13 @@ final class Cockpit extends FrameLayout {
                 }
               }
               if(!waitingInput && inputAttempt<2){
-                if(inputAttempt==0){cancelDismiss();inputSerial=editSerial;}
-                int attempt=++inputAttempt;
                 if(!term.contentEquals(query.getText()))query.setText(term);
+                if(inputAttempt==0){
+                  cancelDismiss();inputSerial=editSerial;
+                  searchState.begin(term,term.equals(submitted)?null:searchFrame(current),now);
+                  fingerprint="";
+                }
+                int attempt=++inputAttempt;
                 keyboard(false);
                 waitingInput=surface.search(term,()->waitingInput && attempt==inputAttempt && serial==voiceSerial && d.b.pending(req) && mode==SEARCH && goal==0 && term.contentEquals(query.getText()),ok->{
                   waitingInput=false;
@@ -829,15 +925,85 @@ final class Cockpit extends FrameLayout {
       }
     },180);
   }
+  String searchKey(){return SEARCH+"/"+searchState.request()+"/"+searchState.status+"/"+searchState.target();}
+  String searchCategory(){return searchState.category.isEmpty()?"单曲":searchState.category;}
+  boolean searchTab(Entry e){return e.tap() && !e.edit && e.rect.height()<=d.flutterPx(52) && !SearchState.category(e.label).isEmpty();}
+  boolean searchItemReady(Entry item,int request){return searchPageFor(item,request)!=null;}
+  private Page searchPageFor(Entry item,int request){
+    if(!searchState.current(request) || searchState.status!=SearchState.Status.RESULTS || !searchCategory().equals(searchState.target()))return null;
+    try{
+      Page fresh=surface.snapshot();
+      if(!coverPage(fresh) || identify(fresh)!=SEARCH)return null;
+      for(Entry tab:fresh.items)if(searchTab(tab) && tab.selected && !searchCategory().equals(SearchState.category(tab.label)))return null;
+      for(Entry row:fresh.items)if(row.id==item.id && row.label.equals(item.label) && row.rect.equals(item.rect) && searchRow(fresh,row))return fresh;
+    }catch(ReflectiveOperationException | RuntimeException unavailable){return null;}
+    return null;
+  }
+  ArrayList<Entry> searchRows(Page p){
+    ArrayList<Entry> rows=new ArrayList<>();
+    for(Entry e:p.items)if(searchRow(p,e))rows.add(e);
+    return rows;
+  }
+  SearchState.Frame searchFrame(Page p){
+    SearchState.Frame frame=new SearchState.Frame();
+    for(Entry e:p.items){
+      if(e.edit)continue;
+      if(searchTab(e))frame.tab(e.label,e.selected);
+      // The host puts progress, failure and no-match labels on the tappable body.
+      if(!e.tap() || e.rect.height()>d.flutterPx(150))frame.label(e.id,e.label);
+    }
+    for(Entry row:searchRows(p))frame.rows.add(row.id+"/"+row.label);
+    return frame;
+  }
+  void chooseCategory(String name){
+    if(mode!=SEARCH || preview!=0 || manual || goal!=0 || leaving!=0 || !searchState.tabs.containsKey(name)
+        || name.equals(searchState.target()) || !coverPage(current))return;
+    d.b.cancelVoice();d.b.cancelStart();searchState.queue(name);
+    updateTabSelection();fingerprint="";schedule(0);
+  }
+  boolean switchCategory(Page p,SearchState.Frame frame,long now){
+    if(mode!=SEARCH || preview!=0 || manual || goal!=0 || leaving!=0 || !coverPage(p))return false;
+    String name=searchState.target();
+    for(Entry tab:p.items)if(searchTab(tab) && name.equals(SearchState.category(tab.label))){
+      searchState.queue(searchState.category);
+      if(!dispatchTap(tab,false,p))return false;
+      searchState.select(name,frame,now);
+      fingerprint=searchKey();
+      // Leave the header and tabs attached during a host switch. Only the results
+      // become unavailable. Never allow a tap on the preceding category's rows.
+      if(tabStrip!=null && tabStrip.isShown() && tabStrip.getParent() instanceof LinearLayout){
+        LinearLayout col=(LinearLayout)tabStrip.getParent();
+        int start=col.indexOfChild(tabStrip)+1;
+        clearGrid();
+        if(start<col.getChildCount())col.removeViews(start,col.getChildCount()-start);
+        TextView wait=text(SearchState.Status.LOADING.message,21,DIM);wait.setGravity(Gravity.CENTER);
+        col.addView(wait,new LinearLayout.LayoutParams(-1,0,1));
+      }else drawPage(p);
+      return true;
+    }
+    return false;
+  }
+  void redrawSearch(){
+    if((preview==0?mode:preview)!=SEARCH)return;
+    int actual=mode;
+    try{mode=SEARCH;drawPage(new Page());}finally{mode=actual;}
+    fingerprint="";
+  }
+  void inputFailed(int request){
+    if(!searchState.current(request))return;
+    searchState.failed(request);fingerprint="";schedule(0);
+  }
   void submit(){
     voiceSerial++;d.b.cancelVoice();
     String q=query.getText().toString().trim();if(q.isEmpty()){d.b.toast("请输入关键词");return;}
-    if(preview==SEARCH){queuedQuery=q;keyboard(false);return;}
-    cancelDismiss();int serial=editSerial;keyboard(false);
-    if(!surface.search(q,()->!manual && mode==SEARCH && goal==0 && q.equals(query.getText().toString().trim()),ok->{
-      if(!ok){d.b.toast("搜索框未就绪，请重新搜索");return;}
+    cancelDismiss();int serial=editSerial;submittedEdit=serial;keyboard(false);
+    int request=searchState.begin(q,searchFrame(current),SystemClock.uptimeMillis());
+    redrawSearch();
+    if(preview==SEARCH){queuedQuery=q;return;}
+    if(!surface.search(q,()->searchState.current(request) && !manual && mode==SEARCH && goal==0 && leaving==0 && q.equals(query.getText().toString().trim()),ok->{
+      if(!ok){inputFailed(request);return;}
       submitted=q;hideAfterSubmission(q,serial);after=SystemClock.uptimeMillis()+60;fastUntil=after+650;fingerprint="";schedule(60);
-    }))d.b.toast("搜索框未就绪，请重新搜索");
+    },page->searchState.beforeInput(searchFrame(page))))inputFailed(request);
   }
   TextView action(String label,OnClickListener click,boolean hot){TextView t=d.button(label,click);t.setBackground(hot?d.ripple(INK,30):d.glass.surface(30,false));if(hot){t.setTextColor(NIGHT);t.setTypeface(Typeface.DEFAULT_BOLD);}font(t,17);return t;}
   LinearLayout section(){LinearLayout col=d.col();content.addView(col,d.fill());return col;}
@@ -910,9 +1076,27 @@ final class Cockpit extends FrameLayout {
     }
     return unique;
   }
+  // FN can keep the last playing indicator after a restart, before a session
+  // exists. Identify the title-only row by its place in the album, independently
+  // of the playback metadata used by playState() to decide whether to highlight it.
+  private boolean activeAlbumRow(Page p,Entry e){
+    if(mode!=DETAIL || !"专辑".equals(searchCategory()) || requested.isEmpty() || (!requested.equals(detail) && !p.has(requested))
+        || e.label.isEmpty() || e.label.contains("\n") || !e.tap() || e.edit || e.rect.width()<p.width*.9f
+        || e.rect.height()<d.flutterPx(46) || e.rect.height()>d.flutterPx(60))return false;
+    Entry shuffle=p.collectionAction("随机");
+    if(e.rect.top<(shuffle==null?d.flutterPx(80):shuffle.rect.bottom))return false;
+    if(shuffle!=null && e.rect.top-shuffle.rect.bottom<=d.flutterPx(32))return true;
+    for(Entry other:p.items){
+      if(other.edit || !other.tap() || !other.title().matches("-|[0-9]{1,3}") || other.sub().isEmpty()
+          || other.rect.left!=e.rect.left || other.rect.right!=e.rect.right)continue;
+      if(Math.abs(other.rect.top-e.rect.bottom)<=2 || Math.abs(e.rect.top-other.rect.bottom)<=2)return true;
+    }
+    return e.label.equals(d.b.title);
+  }
   ArrayList<Entry> tracks(Page p){
     ArrayList<Entry> result=new ArrayList<>();
     for(Entry e:p.items){if(!e.tap()||e.edit||e.label.isEmpty()||e.rect.height()<d.flutterPx(42)||e.rect.height()>d.flutterPx(132))continue;
+      if(activeAlbumRow(p,e)){result.add(e);continue;}
       if(e.label.contains("\n") && !e.title().matches("歌曲|歌手|专辑|歌单|单曲|综合") && e.label.split("\n").length<=4)result.add(e);
     }return result;
   }
@@ -992,14 +1176,69 @@ final class Cockpit extends FrameLayout {
     });
     return true;
   }
+  private android.widget.HorizontalScrollView tabStrip;
+  private String tabLayout="";
+  private final Map<String,TextView> tabButtons=new LinkedHashMap<>();
+  private void addSearchTabs(LinearLayout col){
+    String layout=unit+"/"+d.fontPercent+"/"+searchState.tabs;
+    if(!layout.equals(tabLayout)){
+      tabLayout=layout;tabButtons.clear();
+      tabStrip=new android.widget.HorizontalScrollView(getContext());
+      tabStrip.setHorizontalScrollBarEnabled(false);
+      LinearLayout filters=d.row();
+      for(Map.Entry<String,String> filter:searchState.tabs.entrySet()){
+        String label=filter.getValue(),name=filter.getKey();
+        TextView category=action(label,v->chooseCategory(name),false);
+        tabButtons.put(name,category);
+        LinearLayout.LayoutParams tab=box(100,48);
+        tab.width=Math.max(tab.width,(int)Math.ceil(category.getPaint().measureText(label))+u(36));
+        tab.rightMargin=u(12);filters.addView(category,tab);
+      }
+      tabStrip.addView(filters,new FrameLayout.LayoutParams(-2,-1));
+    }
+    updateTabSelection();
+    if(tabStrip.getParent()!=null)((ViewGroup)tabStrip.getParent()).removeView(tabStrip);
+    col.addView(tabStrip,line(64));
+  }
+  private void updateTabSelection(){
+    for(Map.Entry<String,TextView> tab:tabButtons.entrySet()){
+      TextView button=tab.getValue();boolean on=tab.getKey().equals(searchState.target());
+      if(button.isSelected()!=on){
+        button.setSelected(on);button.setBackground(d.glass.surface(24,on));button.setTextColor(on?ACCENT:INK);
+      }
+    }
+  }
+  private void requestDetailCover(Page p,Entry title){
+    if(title==null || title.edit || !title.title().equals(detail) || title.rect.top<=d.flutterPx(255)
+        || Math.abs(title.rect.centerX()-p.width/2)>p.width/5 || detailSlot==null)return;
+    int side=Math.min(Math.min(p.width/2,d.flutterPx(240)),title.rect.top-d.flutterPx(124));
+    copyCover(title,detailSlot,(p.width-side)/2,title.rect.top-d.flutterPx(18)-side,side,400);
+  }
+  private void bindAlbumCover(FrameLayout slot,Bitmap art){
+    slot.removeAllViews();
+    ImageView cover=new ImageView(getContext());cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+    cover.setImageBitmap(art);slot.setTag(art);slot.addView(cover,d.fill());
+  }
   void results(Page p){
-    ArrayList<Entry> rows=tracks(p);LinearLayout row=d.row();content.addView(row,d.fill());
+    ArrayList<Entry> rows=mode==SEARCH?searchRows(p):tracks(p);LinearLayout row=d.row();content.addView(row,d.fill());
     if(mode==DETAIL){
       if(firstLabel.isEmpty() && !rows.isEmpty() && p.collectionAction("播放")!=null)firstLabel=rows.get(0).label;
       Entry albumName=null;
       for(int i=0;i<p.items.size();i++){
         Entry e=p.items.get(i);if(e.label.matches("(共\\s*)?\\d+\\s*首.*")){
-          count=e.label;for(int j=i-1;j>=0;j--){Entry before=p.items.get(j);if(!before.tap() && !before.label.isEmpty()){detail=before.title();albumName=before;break;}}break;
+          count=e.label;
+          Entry selected=requested.isEmpty()?null:p.named(requested);
+          if(selected!=null && !selected.edit && selected.rect.bottom<=e.rect.top)albumName=selected;
+          if(albumName==null)for(int j=i-1;j>=0;j--){Entry before=p.items.get(j);if(!before.tap() && !before.label.isEmpty()){albumName=before;break;}}
+          if(albumName!=null)detail=albumName.title();
+          if("专辑".equals(searchCategory()) && requested.equals(detail)){
+            Entry play=p.collectionAction("播放");
+            if(play!=null)for(Entry credit:p.items){
+              if(credit.edit || credit.label.isEmpty() || credit.rect.top<e.rect.bottom || credit.rect.bottom>play.rect.top)continue;
+              if(Math.abs(credit.rect.centerX()-p.width/2)<p.width/5){albumArtist=credit.title();break;}
+            }
+          }
+          break;
         }
       }
       LinearLayout left=d.col();left.setGravity(Gravity.CENTER);int width=Math.min(ww/3,u(330));row.addView(left,new LinearLayout.LayoutParams(width,-1));
@@ -1007,38 +1246,35 @@ final class Cockpit extends FrameLayout {
         FrameLayout art=sleeve(detail.isEmpty()?requested:detail,2);left.addView(art,new LinearLayout.LayoutParams(edge,edge));
         detailSlot=art;
         if(detailArt!=null)showArtwork(art,detailArt,false);
-        else if(albumName!=null && albumName.rect.top>d.flutterPx(255)){
-          int side=Math.min(p.width/2,albumName.rect.top-d.flutterPx(124));copyCover(albumName,art,(p.width-side)/2,albumName.rect.top-d.flutterPx(18)-side,side,400);
-        }
+        if(detailArt==null || detailArt.getWidth()<400)requestDetailCover(p,albumName);
       }
       TextView name=text(detail.isEmpty()?requested:detail,24,INK);name.setGravity(Gravity.CENTER);name.setTypeface(Typeface.DEFAULT_BOLD);left.addView(name,line(48));
       if(!count.isEmpty()){TextView n=text(count,16,DIM);n.setGravity(Gravity.CENTER);left.addView(n,line(33));}
       LinearLayout transport=d.row();left.addView(transport,new LinearLayout.LayoutParams(width-u(14),u(60)));
-      for(String s:new String[]{"播放","随机"}){TextView t=action(s.equals("播放")?"播放全部":s,v->playCollection(s),s.equals("播放"));LinearLayout.LayoutParams lp=d.weight();lp.setMargins(u(4),u(4),u(4),u(4));transport.addView(t,lp);}
+      boolean artist=artistPage(p);
+      for(String s:new String[]{"播放",artist?"专辑":"随机"}){
+        TextView t=action(s.equals("播放")?"播放全部":s,v->{
+          if(!artist){playCollection(s);return;}
+          if(s.equals("专辑")){artistAlbums();return;}
+          Entry play=current.action("播放全部");
+          if(artistPage(current) && play!=null && play.tap())tap(play);else nativePage();
+        },s.equals("播放"));
+        LinearLayout.LayoutParams lp=d.weight();lp.setMargins(u(4),u(4),u(4),u(4));transport.addView(t,lp);
+      }
     }else if(mode==TRACKS){for(String s:new String[]{"全部歌曲","最近播放","收藏"})if(p.has(s))requested=s;heading.setText(requested);}
     boolean history=mode==TRACKS && requested.equals("最近播放");
     boolean repeated=false;
     if(history && !rows.isEmpty()){rows=recent(rows,true);repeated=rows.isEmpty();}
     LinearLayout col=d.col();row.addView(col,d.weight());
     if(repeated){col.addView(text("本页歌曲已在前面显示",19,DIM),line(56));grid(col,rows,1,false,p.scroll);return;}
-    if(mode==SEARCH){
-      LinearLayout filters=d.row();
-      for(Entry e:p.items)if(e.tap() && e.title().matches("单曲|歌曲|歌手|专辑|歌单|综合")){
-        TextView category=action(e.title(),v->tap(e),false);
-        category.setSelected(e.selected);
-        if(e.selected){category.setBackground(d.glass.surface(24,true));category.setTextColor(ACCENT);}
-        LinearLayout.LayoutParams tab=box(92,48);tab.rightMargin=u(12);filters.addView(category,tab);
-      }
-      if(filters.getChildCount()>0){
-        android.widget.HorizontalScrollView strip=new android.widget.HorizontalScrollView(getContext());
-        strip.setHorizontalScrollBarEnabled(false);strip.addView(filters,new FrameLayout.LayoutParams(-2,-1));
-        col.addView(strip,line(64));
-      }
-    }
+    if(mode==SEARCH && searchState.status!=SearchState.Status.RESULTS)rows.clear();
+    if(mode==SEARCH && !searchState.category.isEmpty() && !searchState.tabs.isEmpty())addSearchTabs(col);
     if(rows.isEmpty()){
-      String message=mode==SEARCH?(submitted.isEmpty()?"输入关键词，搜索你的飞牛曲库":"暂无匹配结果，试试其他关键词"):"暂无可显示的歌曲";
-      for(Entry e:p.items)if(e.label.contains("未找到")||e.label.contains("无结果")||e.label.contains("暂无")||e.label.contains("没有找到"))message=e.label;
-      col.setGravity(Gravity.CENTER);TextView t=text(message,21,DIM);t.setGravity(Gravity.CENTER);col.addView(t,line(70));col.addView(action("查看飞牛原页",v->nativePage(),false),box(170,54));
+      String message=mode==SEARCH?searchState.status.message:"暂无可显示的歌曲";
+      if(mode!=SEARCH)for(Entry e:p.items)if(e.label.contains("未找到")||e.label.contains("无结果")||e.label.contains("暂无")||e.label.contains("没有找到"))message=e.label;
+      LinearLayout empty=d.col();empty.setGravity(Gravity.CENTER);col.addView(empty,new LinearLayout.LayoutParams(-1,0,1));
+      TextView t=text(message,21,DIM);t.setGravity(Gravity.CENTER);empty.addView(t,line(70));
+      if(mode!=SEARCH || searchState.status!=SearchState.Status.LOADING)empty.addView(action("查看飞牛原页",v->nativePage(),false),box(170,54));
     }else{
       int listWidth=ww-(mode==DETAIL?Math.min(ww/3,u(330)):0);
       // The host may expose only two tracks below a tall playlist header.
@@ -1048,34 +1284,75 @@ final class Cockpit extends FrameLayout {
   }
   void grid(LinearLayout parent,List<Entry> rows,int columns,boolean albums,Entry scroll){
     ScrollView sc=scroll();parent.addView(sc,new LinearLayout.LayoutParams(-1,0,1));LinearLayout col=d.col();col.setGravity(Gravity.TOP);sc.addView(col);LinearLayout row=null;
+    boolean pagedGrid=mode==SEARCH || mode==DETAIL;
+    int rowCount=(rows.size()+columns-1)/columns;
+    int room=hh-(mode==SEARCH && tabStrip!=null && tabStrip.getParent()==parent?u(64):0);
+    int minimum=Math.max(u(mode==SEARCH?64:77),u(60)*d.fontPercent/100);
+    int directions=scroll==null?0:scroll.actions&48;
+    boolean pagerVisible=!fingerprint.isEmpty() && (directions!=0 || (pagedGrid && rowCount>1 && rowCount*minimum>room));
+    if(pagerVisible)room-=u(54);
     int height=u(77);
-    if(mode==SEARCH || mode==DETAIL){
-      int rowCount=Math.max(1,(rows.size()+columns-1)/columns);
-      height=Math.max(height,Math.min(u(mode==DETAIL?114:108),(hh-u(mode==DETAIL?58:122))/rowCount));
-    }
     for(int i=0;i<rows.size();i++){
-      if(i%columns==0){row=d.row();col.addView(row,new LinearLayout.LayoutParams(-1,albums?Math.min(ww/columns+u(72),u(335)):height));}
+      if(i%columns==0){
+        if(mode==SEARCH || mode==DETAIL)
+          height=DriveLayout.rowHeight(room,rowCount,minimum,u(mode==DETAIL?114:108),i/columns);
+        row=d.row();col.addView(row,new LinearLayout.LayoutParams(-1,albums?Math.min(ww/columns+u(72),u(335)):height));
+      }
       Entry e=rows.get(i);LinearLayout cell=albums?d.col():d.row();cell.setGravity(albums?Gravity.CENTER:Gravity.CENTER_VERTICAL);cell.setBackground(d.ripple(0,12));cell.setFocusable(true);d.glass.press(cell);
-      cell.setPadding(u(5),u(6),u(12),u(6));boolean set=albums||e.sub().matches("\\d+\\s*首.*");
+      boolean category=mode==SEARCH && !"单曲".equals(searchCategory());
+      cell.setPadding(u(5),u(6),u(12),u(6));boolean set=albums||category||e.sub().matches("\\d+\\s*首.*");
       int edge=albums?Math.min(ww/columns-u(26),u(244)):mode==SEARCH?Math.min(u(76),height-u(21)):u(56);
-      FrameLayout image=sleeve(e.title(),i);cell.addView(image,new LinearLayout.LayoutParams(edge,edge));
-      if(!albums && !set)cover(e,image);
+      // Album tracks expose a track number (or dash) followed by the song name.
+      // Keep the original label for the host action and never crop the number as artwork.
+      boolean numbered=mode==DETAIL && "专辑".equals(searchCategory()) && e.title().matches("-|[0-9]{1,3}") && !e.sub().isEmpty();
+      boolean albumRow=numbered || activeAlbumRow(current,e);
+      String[] songParts=numbered?e.label.split("\n",3):null;
+      String title=numbered?songParts[1].trim():e.title();
+      String subtitle=albumRow?(numbered && songParts.length==3?songParts[2].trim():detail.isEmpty()?requested:detail):e.sub();
+      FrameLayout image=sleeve(title,i);cell.addView(image,new LinearLayout.LayoutParams(edge,edge));
+      if(albumRow){
+        if(detailArt!=null)bindAlbumCover(image,detailArt);
+        else {image.removeAllViews();TextView number=text(!numbered || "-".equals(e.title())?"♪":e.title(),18,DIM);number.setGravity(Gravity.CENTER);image.addView(number,d.fill());}
+      }else if(!albums && (!set || category))cover(e,image);
       else if(albums)playlistCover(e,image);
       LinearLayout meta=d.col();meta.setGravity(Gravity.CENTER_VERTICAL);meta.setPadding(albums?u(6):u(16),albums?u(7):0,0,0);cell.addView(meta,albums?new LinearLayout.LayoutParams(edge,u(66)):d.weight());
-      TextView name=text(e.title(),19,INK);if(!set){displayed.put(name,e);artSlots.put(name,image);}name.setTypeface(Typeface.DEFAULT_BOLD);
-      meta.addView(name,wrap());meta.addView(text(e.sub(),15,DIM),wrap());
+      TextView name=text(title,19,INK);
+      if(!set || category){
+        (category?categoryArt:displayed).put(name,e);artSlots.put(name,image);
+        if(albumRow)albumRows.add(name);
+      }
+      name.setTypeface(Typeface.DEFAULT_BOLD);
+      meta.addView(name,wrap());meta.addView(text(subtitle,15,DIM),wrap());
       cell.setOnClickListener(v->{if(set)requested=e.title();tap(e);});row.addView(cell,d.weight());
     }
     if(row!=null)while(row.getChildCount()<columns)row.addView(new View(getContext()),d.weight());
-    if(scroll!=null && (scroll.actions&48)!=0 && !fingerprint.isEmpty()){
+    if(pagerVisible){
       LinearLayout pager=d.row();pager.setGravity(Gravity.CENTER);parent.addView(pager,line(54));
       for(int i=0;i<2;i++){
         boolean next=i==1;int what=next?AccessibilityNodeInfo.ACTION_SCROLL_FORWARD:AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
-        TextView btn=action(next?"下一页  ›":"‹  上一页",v->{if(surface.doAction(scroll,what)){
-          if(mode==TRACKS && requested.equals("最近播放"))historyIndex=Math.max(0,Math.min(historyPages.size(),historyIndex+(next?1:-1)));
-          after=SystemClock.uptimeMillis()+350;fingerprint="";schedule(350);
-        }else d.b.toast("已到列表边界");},false);
-        btn.setEnabled((scroll.actions&(next?16:32))!=0);btn.setAlpha(btn.isEnabled()?1:.4f);pager.addView(btn,box(132,48));
+        TextView btn=action(next?"下一页  ›":"‹  上一页",v->{
+          // A single host viewport can span several screens at the driver's text size.
+          int direction=next?1:-1;
+          if(pagedGrid && sc.canScrollVertically(direction)){
+            sc.scrollBy(0,direction*sc.getHeight());return;
+          }
+          if(scroll!=null && (directions&(next?16:32))!=0 && surface.doAction(scroll,what)){
+            if(mode==TRACKS && requested.equals("最近播放"))historyIndex=Math.max(0,Math.min(historyPages.size(),historyIndex+direction));
+            after=SystemClock.uptimeMillis()+350;fingerprint="";schedule(350);
+          }else d.b.toast("已到列表边界");
+        },false);
+        pager.addView(btn,box(132,48));
+      }
+      Runnable refresh=()->{
+        for(int i=0;i<2;i++){
+          boolean enabled=(directions&(i==1?16:32))!=0 || (pagedGrid && sc.canScrollVertically(i==1?1:-1));
+          View button=pager.getChildAt(i);button.setEnabled(enabled);button.setAlpha(enabled?1:.4f);
+        }
+      };
+      refresh.run();
+      if(pagedGrid){
+        sc.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->refresh.run());
+        sc.setOnScrollChangeListener((v,x,y,oldX,oldY)->refresh.run());
       }
     }
   }
@@ -1088,8 +1365,38 @@ final class Cockpit extends FrameLayout {
     if(e.rect.height()<e.rect.width()||e.rect.width()>current.width*.65f)return;
     copyCover(e,slot,e.rect.left,e.rect.top,e.rect.width(),360);
   }
+  String imageKey(Entry e){
+    if(mode==SEARCH){
+      // Rebuilt tabs can allocate new IDs. Keep first-page reuse but isolate later
+      // pages and same-name recordings, even when the old row has left the tree.
+      String key="search/"+searchState.term+"\n"+searchCategory()+"\n"+e.label;
+      if(current.listOffset>0 || (current.scroll!=null && (current.scroll.actions&32)!=0))
+        return key+"\n@"+Math.round(current.listOffset)+"#"+e.id;
+      for(Entry other:current.items)if(other.id!=e.id && other.label.equals(e.label) && other.tap())return key+"\n#"+e.id;
+      return key;
+    }
+    return rowCoverKey(e);
+  }
+  boolean coverPage(Page p){
+    if(p.has("退出登录") || p.has("对话框"))return false;
+    if(mode!=SEARCH)return p.editors==0;
+    return p.search() && !searchState.term.isEmpty() && surface.hasQuery(p,searchState.term)
+        && searchState.term.equals(query.getText().toString().trim()) && !d.b.searching();
+  }
+  boolean searchRow(Page p,Entry e){
+    if(e.edit || !e.tap() || (e.actions&12)!=0 || e.rect.width()<p.width*.85f || e.title().isEmpty()
+        || e.rect.height()<d.flutterPx(56) || e.rect.height()>d.flutterPx(92) || !p.search() || p.editor==null)return false;
+    // Validate the host header once for all rows and crop checks in this frame.
+    if(p.searchTop<0){
+      p.searchTop=Integer.MAX_VALUE;
+      for(Entry tab:p.items)if(tab.rect.top>=p.editor.rect.bottom-1 && tab.rect.bottom<=p.editor.rect.bottom+d.flutterPx(96) && searchTab(tab)){
+        p.searchTop=tab.rect.bottom;break;
+      }
+    }
+    return p.searchTop<=e.rect.top+1;
+  }
   void cover(Entry e,FrameLayout slot){
-    String key=rowCoverKey(e);
+    String key=imageKey(e);
     if(!key.isEmpty()){
       Bitmap cached=listCovers.get(key);
       if(cached!=null && !cached.isRecycled()){
@@ -1097,17 +1404,38 @@ final class Cockpit extends FrameLayout {
       }
       slot.setTag(key);
     }
-    if(mode==SEARCH||e.rect.height()<d.flutterPx(60))return;
+    if(mode==SEARCH){
+      if(!searchRow(current,e))return;
+      int edge=d.flutterPx(42);
+      copyCover(e,slot,e.rect.left+d.flutterPx(19),e.rect.centerY()-edge/2,edge,100);return;
+    }
+    if(e.rect.height()<d.flutterPx(60))return;
     int edge=d.flutterPx(46);
     copyCover(e,slot,e.rect.left+d.flutterPx(17),e.rect.centerY()-edge/2,edge,100);
   }
   void showArtwork(FrameLayout slot,Bitmap bmp,boolean animate){
+    View old=slot.getChildAt(1);
+    if(old instanceof ImageView && old!=liveCover){
+      ImageView art=(ImageView)old;
+      if(!(art.getDrawable() instanceof BitmapDrawable) || ((BitmapDrawable)art.getDrawable()).getBitmap()!=bmp)
+        art.setImageBitmap(bmp);
+      return;
+    }
     ImageView art=new ImageView(getContext());art.setImageBitmap(bmp);art.setScaleType(ImageView.ScaleType.CENTER_CROP);
     slot.addView(art,1,d.fill());if(animate)d.glass.enter(art,0,195);
   }
   boolean clearCrop(Page page,Entry entry,Rect area){
     // Flutter keeps rows under its pinned toolbar in the semantics tree.
-    if(area.top<d.flutterPx(80) || area.bottom>page.height-d.flutterPx(88))return false;
+    if(mode==SEARCH){
+      if(!searchRow(page,entry) || area.bottom>page.height || area.left<0 || area.right>page.width ||
+          page.editor==null || area.top<=page.editor.rect.bottom || !entry.rect.contains(area))return false;
+      for(Entry item:page.items)if(item!=entry && (item.edit || (item.actions&12)!=0) && Rect.intersects(item.rect,area))return false;
+    }else{
+      // The host may restore a floating mini-player before it reports a song.
+      // Keep its rounded edges out of the row cache even when title is empty.
+      int inset=d.flutterPx(mode==DETAIL?100:88);
+      if(area.top<d.flutterPx(80) || area.bottom>page.height-inset)return false;
+    }
     Entry back=page.back();
     if(back!=null && area.top<back.rect.bottom+d.flutterPx(10))return false;
     for(Entry other:page.items){
@@ -1117,12 +1445,14 @@ final class Cockpit extends FrameLayout {
     return true;
   }
   // Flat loading tiles, note glyphs and text on a toolbar have little distributed detail.
-  static boolean isTrackCrop(Bitmap bmp){
-    int[] bins=new int[512];int distinct=0,peak=0,texture=0;
+  final int[] cropPixels=new int[100*100],bins=new int[512];
+  boolean isTrackCrop(Bitmap bmp){
+    bmp.getPixels(cropPixels,0,100,0,0,100,100);
+    Arrays.fill(bins,0);int distinct=0,peak=0,texture=0;
     for(int by=0;by<4;by++)for(int bx=0;bx<4;bx++){
       int low=255,high=0;
       for(int y=0;y<4;y++)for(int x=0;x<4;x++){
-        int c=bmp.getPixel((bx*4+x)*6+5,(by*4+y)*6+5);
+        int c=cropPixels[((by*4+y)*6+5)*100+(bx*4+x)*6+5];
         if(Color.alpha(c)<240)return false;
         int r=Color.red(c),g=Color.green(c),b=Color.blue(c);
         int bin=(r>>5)*64+(g>>5)*8+(b>>5);
@@ -1132,7 +1462,19 @@ final class Cockpit extends FrameLayout {
       }
       if(high-low>=18)texture++;
     }
-    return peak<202 && distinct>=6 && texture>=7;
+    if(peak<202 && distinct>=6 && texture>=7)return true;
+    // Minimalist covers can have very few edges. Require two substantial, distinct
+    // chromatic regions so a grey loading tile or a single icon cannot qualify.
+    if(peak>=202)return false;
+    for(int i=0;i<bins.length;i++)if(bins[i]>=34){
+      int r=i>>6,g=(i>>3)&7,b=i&7;
+      if(Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b))<3)continue;
+      for(int j=i+1;j<bins.length;j++)if(bins[j]>=34){
+        int x=j>>6,y=(j>>3)&7,z=j&7;
+        if(Math.max(x,Math.max(y,z))-Math.min(x,Math.min(y,z))>=3 && Math.abs(x-r)+Math.abs(y-g)+Math.abs(z-b)>=6)return true;
+      }
+    }
+    return false;
   }
   boolean validCrop(Page page,Entry e,Rect crop){
     if(e.edit || !clearCrop(page,e,crop))return false;
@@ -1143,8 +1485,14 @@ final class Cockpit extends FrameLayout {
   final class CoverJob {
     final Entry entry;final Rect crop;final int size;
     final ArrayList<FrameLayout> slots=new ArrayList<>();
-    Bitmap result;
+    Bitmap result,previous;
     CoverJob(Entry e,Rect area,int resolution){entry=e;crop=area;size=resolution;}
+    // A valid crop can still contain a blending placeholder. Only retain it
+    // across pages when a later frame of the same host row agrees pixel for pixel.
+    boolean settled(Bitmap bmp){
+      if(previous!=null && previous.sameAs(bmp))return true;
+      previous=bmp;return false;
+    }
     boolean visible(){
       slots.removeIf(slot->!slot.isShown() || (size==100 && (!artSlots.containsValue(slot) || slot.getTag() instanceof Bitmap)));
       return !slots.isEmpty();
@@ -1154,21 +1502,45 @@ final class Cockpit extends FrameLayout {
       if(bmp==null)return false;
       if(size==100){
         if(!isTrackCrop(bmp))return false;
-        String id=rowCoverKey(entry);
+        String id=imageKey(entry);
+        boolean confirmed=settled(bmp),bound=false;
         for(FrameLayout slot:slots){
           if(!id.isEmpty() && !id.equals(slot.getTag()))continue;
-          if(!id.isEmpty())listCovers.put(id,bmp);
-          slot.setTag(bmp);
+          // Preview immediately, without another fade. Leave the identity tag
+          // in place so the same job can replace the preview without layering.
+          if(!confirmed){
+            if(liveCover.getParent()!=slot)showArtwork(slot,bmp,false);
+            continue;
+          }
+          bmp=previous;bound=true;slot.setTag(bmp);
           if(liveCover.getParent()==slot)slot.removeView(liveCover);
-          showArtwork(slot,bmp,true);
+          showArtwork(slot,bmp,false);
+        }
+        if(!confirmed)return false;
+        if(!bound)return true;
+        if(!id.isEmpty())listCovers.put(id,bmp);
+        if(mode==SEARCH && "单曲".equals(searchCategory())){
+          id=rowCoverKey(entry);
+          if(!id.isEmpty()){
+            for(Entry other:displayed.values())if(other.id!=entry.id && other.title().equals(entry.title()) && id.equals(rowCoverKey(other)))return true;
+            listCovers.put(id,bmp);
+          }
         }
         if(!id.isEmpty() && id.equals(coverKey(d.b.title,d.b.artist)))d.b.offerListCover();
       }else{
         int rgb=bmp.getPixel(size/4,size/4);
         if(Math.abs(Color.red(rgb)-Color.green(rgb))<6 && Math.abs(Color.blue(rgb)-Color.red(rgb))<7 && Color.red(rgb)<75)return false;
         for(FrameLayout slot:slots){
-          if(slot==detailSlot && mode==DETAIL)detailArt=bmp;
-          showArtwork(slot,bmp,true);
+          if(slot==detailSlot && mode==DETAIL){
+            if(detailArt!=null && detailArt.sameAs(bmp))return true;
+            if(!isTrackCrop(Bitmap.createScaledBitmap(bmp,100,100,true)))return false;
+            if(!settled(bmp)){
+              if(detailArt==null)showArtwork(slot,bmp,false);
+              return false;
+            }
+            bmp=previous;detailArt=bmp;showArtwork(slot,bmp,false);
+            for(TextView name:albumRows)bindAlbumCover(artSlots.get(name),bmp);
+          }else showArtwork(slot,bmp,true);
         }
       }
       return true;
@@ -1182,15 +1554,47 @@ final class Cockpit extends FrameLayout {
     final Choreographer frames=Choreographer.getInstance();
     final ArrayDeque<CoverJob> queue=new ArrayDeque<>(),retry=new ArrayDeque<>();
     final ArrayList<CoverJob> pending=new ArrayList<>(3);
-    SurfaceView source;Surface buffer;int width,height,inFlight;boolean retried;
+    SurfaceView source;Surface buffer;int width,height,inFlight,round;boolean columnFailed;
     boolean valid(){
       // sync assigns a new fingerprint object on redraw, even for identical labels.
-      return covers==this && key==fingerprint && pageMode==mode && mode!=0 && active && !manual && goal==0 && leaving==0 && current.editors==0;
+      return covers==this && key==fingerprint && pageMode==mode && mode!=0 && active && !manual && goal==0 && leaving==0 && (mode==SEARCH?current.search():current.editors==0);
     }
     void cancel(){
       frames.removeFrameCallback(this);
       if(covers==this)covers=null;
       queue.clear();retry.clear();pending.clear();
+    }
+    // Search sleeves form one narrow column. Copy it once, without copying the editor or titles.
+    // Each crop is still validated against a new host frame before publication.
+    void requestColumn(Page page){
+      // Retry a successful copy of immature covers as a column too. Only a
+      // transport error needs the individual PixelCopy fallback.
+      if(pageMode!=SEARCH || columnFailed || queue.size()<2)return;
+      ArrayList<CoverJob> group=new ArrayList<>();
+      Rect strip=new Rect();
+      for(CoverJob job:queue){
+        Rect r=job.crop;
+        if(job.size!=100 || r.width()!=r.height() || r.right>width || r.bottom>height || !job.visible() || !validCrop(page,job.entry,r))continue;
+        if(!strip.isEmpty() && (r.left!=strip.left || r.right!=strip.right || r.top<strip.bottom || r.bottom-strip.top>r.width()*24))break;
+        strip.union(r);group.add(job);
+        if(group.size()==12)break;
+      }
+      if(group.size()<2)return;
+      float scale=100f/strip.width();
+      Bitmap column=Bitmap.createBitmap(100,Math.round(strip.height()*scale),Bitmap.Config.ARGB_8888);
+      try{
+        PixelCopy.request(source,strip,column,code->{
+          if(!valid()){cancel();return;}
+          if(code==PixelCopy.SUCCESS){
+            for(CoverJob job:group){
+              int top=Math.round((job.crop.top-strip.top)*scale);
+              if(top>=0 && top+100<=column.getHeight())job.result=Bitmap.createBitmap(column,0,top,100,100);
+            }
+          }else columnFailed=true;
+          --inFlight;frames.postFrameCallback(this);
+        },d.b.main);
+        queue.removeAll(group);pending.addAll(group);++inFlight;
+      }catch(RuntimeException unavailable){/* Individual requests below remain available. */}
     }
     void request(CoverJob job){
       pending.add(job);
@@ -1213,11 +1617,13 @@ final class Cockpit extends FrameLayout {
         if(source!=null && (source!=s || buffer!=target || width!=s.getWidth() || height!=s.getHeight())){cancel();return;}
         source=s;buffer=target;width=s.getWidth();height=s.getHeight();
         Page page=surface.snapshot();
-        if(page.editors!=0 || page.has("退出登录") || identify(page)!=pageMode){cancel();return;}
+        if(!coverPage(page) || identify(page)!=pageMode){cancel();return;}
         for(CoverJob job:pending){
-          if(job.visible() && validCrop(page,job.entry,job.crop) && !job.publish() && !retried)retry.add(job);
+          if(job.visible() && validCrop(page,job.entry,job.crop) && !job.publish() && round<3)retry.add(job);
         }
         pending.clear();
+        requestColumn(page);
+        if(inFlight!=0)return;
         while(!queue.isEmpty() && pending.size()<3){
           CoverJob job=queue.remove();Rect r=job.crop;
           if(!job.visible() || r.right>s.getWidth() || r.bottom>s.getHeight() || !validCrop(page,job.entry,r))continue;
@@ -1226,17 +1632,18 @@ final class Cockpit extends FrameLayout {
         if(inFlight!=0)return;
         if(!pending.isEmpty())frames.postFrameCallback(this);
         else if(!retry.isEmpty()){
-          retried=true;queue.addAll(retry);retry.clear();frames.postFrameCallbackDelayed(this,350);
+          ++round;queue.addAll(retry);retry.clear();
+          frames.postFrameCallbackDelayed(this,round==1?320:round==2?550:950);
         }else cancel();
       }catch(ReflectiveOperationException|RuntimeException unavailable){cancel();}
     }
   }
   void copyCover(Entry e,FrameLayout slot,int x,int y,int edge,int resolution){
-    if(Build.VERSION.SDK_INT<26 || fingerprint.isEmpty() || edge<=0 || x<0 || y<0 || e.edit || current.editors!=0)return;
+    if(Build.VERSION.SDK_INT<26 || fingerprint.isEmpty() || edge<=0 || x<0 || y<0 || e.edit || (mode==SEARCH?!current.search():current.editors!=0))return;
     Rect area=new Rect(x,y,x+edge,y+edge);
     if(resolution==100 && !e.rect.contains(area))return;
     if(covers!=null && !covers.valid())covers.cancel();
-    if(covers==null){covers=new CoverBatch();covers.frames.postFrameCallbackDelayed(covers,420);}
+    if(covers==null){covers=new CoverBatch();covers.frames.postFrameCallbackDelayed(covers,mode==SEARCH?64:130);}
     for(CoverJob job:covers.queue){
       if(job.entry.id==e.id && job.size==resolution && job.crop.equals(area) && job.entry.label.equals(e.label) && job.entry.rect.equals(e.rect)){
         if(!job.slots.contains(slot))job.slots.add(slot);

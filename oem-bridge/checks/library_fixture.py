@@ -81,13 +81,32 @@ def response(path, query):
                     id=guid(75), guid=guid(75), transcode=False, needTranscode=False, format='mp3')
     if path.endswith(('/track/metadata', '/track/audio-info', '/track/detail')):
         return next((t for t in tracks if t['guid'] in query), tracks[0])
+    artist_album = next((a for a in albums if a['artists'][0]['guid'] in query), None)
+    if path.endswith('/artist/detail'):
+        item = artist_album or albums[0]
+        return dict(item['artists'][0], coverId=item['coverId'], albumCount=1, trackCount=4,
+                    isFavorite=False, albums=[item], tracks=[t for t in tracks if t['albumGUID'] == item['guid']])
     album = next((a for a in albums if a['guid'] in query), None)
     if path.endswith('/album/detail'):
         album = album or albums[0]
         return dict(album, tracks=[t for t in tracks if t['albumGUID'] == album['guid']])
-    if any(s in path for s in ('/list', '/search/', 'batch-detail', '/recent', '/album/track', '/track/album')):
+    if any(s in path for s in ('/list', '/search/', 'batch-detail', '/recent', '/album/track', '/track/album',
+                              '/artist/track', '/artist/album', '/playlist/track')):
         rows = []
-        if '/playlist/' in path or '/search/playlist' in path:
+        term = parse_qs(query).get('q', [''])[0].lower()
+        if '/search/' in path and term == 'nomatch229':
+            return dict(list=[], total=0, totalCount=0, page=1, size=50)
+        if '/search/artist' in path and term == 'drive':
+            rows = [dict(a['artists'][0], coverId=a['coverId'], albumCount=1, trackCount=4) for a in albums]
+        elif '/search/album' in path and term == 'drive':
+            rows = albums
+        elif path.endswith(('/playlist/list-track', '/playlist/track', '/playlist/track/list')):
+            rows = tracks
+        elif path.endswith(('/artist/list-track', '/artist/track', '/artist/track/list')) or ('/track/' in path and artist_album):
+            rows = [t for t in tracks if t['albumGUID'] == (artist_album or albums[0])['guid']]
+        elif path.endswith(('/artist/list-album', '/artist/album', '/artist/album/list')) or ('/album/' in path and artist_album):
+            rows = [artist_album or albums[0]]
+        elif '/playlist/' in path or '/search/playlist' in path:
             rows = playlists
         elif '/album/track' in path or '/album/list-track' in path or '/track/' in path:
             rows = [t for t in tracks if not album or t['albumGUID'] == album['guid']]
@@ -179,6 +198,14 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         name = url.path.split('/')[-1]
         experiment = self.server.experiment
+        if '/search/' in url.path:
+            term = parse_qs(url.query).get('q', [''])[0]
+            if term in ('Drive', 'NoMatch229', 'Fail229'):
+                experiment.request('search-' + name)
+                time.sleep(self.server.search_delay)
+                if term == 'Fail229':
+                    self.send_error(503)
+                    return
         if self.server.playlist_delay and '/playlist/' in url.path and name.startswith('list'):
             experiment.request('playlist-list')
             time.sleep(self.server.playlist_delay)
@@ -225,6 +252,7 @@ if __name__ == '__main__':
     parser.add_argument('--stall-seconds', type=int, default=0, help='delay selected segment once (55 for StreamChecks)')
     parser.add_argument('--playlist-delay', type=int, default=0, choices=range(0, 11),
                         help='seconds before serving playlist rows (use 4 with voice-chart)')
+    parser.add_argument('--search-delay', type=int, default=0, choices=range(0, 12))
     args = parser.parse_args()
     if not 0 <= args.stall_seconds <= 60:
         parser.error('stall must be within 0..60 seconds')
@@ -245,6 +273,7 @@ if __name__ == '__main__':
             parser.error('StreamChecks needs five 10-second segments and a following segment')
     with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
         server.media = media
+        server.search_delay = args.search_delay
         server.playlist_delay = args.playlist_delay
         server.experiment = Experiment(args.stall_seconds, args.stall_segment)
         print('fixture ready', len(media)-1, 'segments', server.experiment.status(), flush=True)

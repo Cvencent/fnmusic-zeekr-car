@@ -22,6 +22,9 @@ public final class MockCenter {
   public volatile int refuseOnce,refuseAlways;
   public volatile String observedOwner="";
   public volatile String clockLyric="";
+  public volatile boolean recordCover;
+  public volatile android.net.Uri acceptedCover;
+  public final List<String> cardTrace=new java.util.concurrent.CopyOnWriteArrayList<>();
   public IBinder queryInfo()throws RemoteException{return endpoint(control,10);}
   public void grantAgain()throws RemoteException{
     owner="com.trim.music";
@@ -141,7 +144,14 @@ public final class MockCenter {
           IBinder next=in.readStrongBinder();if(info!=null && info!=next)infoChanges++;
           info=next;title=field(info,2);lyric=field(info,12);
           if(owner.equals("com.trim.music"))selectedCards++;
-          published++;out.writeInt(1);break;
+          published++;
+          if(recordCover){
+            android.net.Uri image=cover();
+            cardTrace.add("#"+published+" request="+requests+" ownerReads="+ownerReads+" queue="+queueCount
+                +" artwork="+(image!=null)+" lyricChars="+(lyric==null?0:lyric.length()));
+            acceptedCover=image;
+          }
+          out.writeInt(1);break;
         case 11:
           if(failProgress)throw new RemoteException("progress failed");require(in.readLong()>=0);
           if(readLyricsOnClock && info!=null)clockLyric=field(info,12);

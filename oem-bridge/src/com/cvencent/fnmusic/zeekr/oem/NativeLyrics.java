@@ -25,7 +25,7 @@ import java.util.regex.Pattern;
 public final class NativeLyrics {
   private NativeLyrics() {}
   private static final int MAX=65536;
-  private static final Pattern KEY=Pattern.compile("(?i)(?:.*[._])?(?:fullLyrics|ohosAvSessionLyric|lyrics?|lrc|lyricContent|syncedLyrics|lyricLines|lyricList)");
+  static final Pattern KEY=Pattern.compile("(?i)(?:.*[._])?(?:fullLyrics|ohosAvSessionLyric|lyrics?|lrc|lyricContent|syncedLyrics|lyricLines|lyricList)");
   private static final Pattern STAMP=Pattern.compile("\\[(\\d{1,3}):(\\d{1,2})(?:[.:]\\d{1,3})?\\]");
   private static final Pattern ID=Pattern.compile("[a-zA-Z0-9_-]{1,180}");
   private static final String[] FIELDS={"fullLyrics","ohosAvSessionLyric","lrc","syncedLyrics","lyrics","lyric","lyricContent","lyricLines","lyricList","lines","content","data"};
@@ -33,9 +33,14 @@ public final class NativeLyrics {
   // Optional audio_service hook at the branch which otherwise drops Map and List extras.
   public static void preserve(MediaMetadataCompat.Builder builder,String key,Object value) {
     try {
-      if(!(value instanceof List || value instanceof Map) || key==null || !KEY.matcher(key).matches())return;
-      String text=decode(value,0);
-      if(!text.isEmpty())builder.putString(key,text);
+      if(!(value instanceof List || value instanceof Map) || key==null)return;
+      if("extras".equals(key)){
+        String nested=fromExtras(value);
+        if(!nested.isEmpty())builder.putString("extras.lyrics",nested);
+      }else if(KEY.matcher(key).matches()){
+        String text=decode(value,0);
+        if(!text.isEmpty())builder.putString(key,text);
+      }
     } catch(RuntimeException | StackOverflowError ignored) {}
   }
 
@@ -43,25 +48,48 @@ public final class NativeLyrics {
     if(metadata==null)return "";
     try {
       Bundle item=metadata.getBundle();
-      for(String name:FIELDS)if(KEY.matcher(name).matches() && item.containsKey(name)){
-        String result=decode(item.get(name),0);
-        if(!result.isEmpty())return result;
-      }
-      for(String name:item.keySet())if(name!=null && KEY.matcher(name).matches()){
-        String result=decode(item.get(name),0);
-        if(!result.isEmpty())return result;
-      }
-      Object extras=item.get("extras");
-      if(extras instanceof String && ((String)extras).length()<=MAX && ((String)extras).trim().startsWith("{")){
-        try {extras=new JSONObject((String)extras);} catch(Exception | StackOverflowError ignored){extras=null;}
-      }
-      if(extras!=null)for(String name:FIELDS)if(KEY.matcher(name).matches()){
-        String nested=decode(get(extras,name),0);
-        if(!nested.isEmpty())return nested;
-      }
-      if(ctx!=null)return offline(ctx,item);
-    } catch(IOException | RuntimeException ignored) {}
-    return "";
+      String best=fromExtras(item);
+      for(String name:item.keySet())if(name!=null && KEY.matcher(name).matches() && !java.util.Arrays.asList(FIELDS).contains(name))
+        best=better(best,decode(item.get(name),0));
+      best=better(best,fromExtras(item.get("extras")));
+      return best.isEmpty()?readOffline(ctx,metadata):best;
+    } catch(RuntimeException | StackOverflowError ignored){return "";}
+  }
+
+  static String readOffline(Context ctx,MediaMetadataCompat metadata){
+    if(ctx==null || metadata==null)return "";
+    try {return offline(ctx,metadata.getBundle());}
+    catch(IOException | RuntimeException ignored){return "";}
+  }
+
+  private static String fromExtras(Object extras){
+    if(extras instanceof String){
+      String json=(String)extras;
+      if(json.length()>MAX || !json.trim().startsWith("{"))return "";
+      try {extras=new JSONObject(json);} catch(Exception | StackOverflowError ignored){return "";}
+    }
+    String best="";
+    if(extras!=null)for(String name:FIELDS)if(KEY.matcher(name).matches())
+      best=better(best,decode(get(extras,name),0));
+    return best;
+  }
+
+  private static String better(String current,String candidate){
+    if(current.isEmpty())return candidate;
+    if(candidate.isEmpty() || candidate.equals(current))return current;
+    List<LrcParser.Line> a=LrcParser.parse(current),b=LrcParser.parse(candidate);
+    return b.size()>a.size() || (b.size()==a.size() && broader(b,a))?candidate:current;
+  }
+
+  // A compact window is valid on its own. Only prefer broader coverage when both exist.
+  static boolean window(List<LrcParser.Line> rows){
+    return rows.size()<=4 && span(rows)<=18000;
+  }
+  static boolean broader(List<LrcParser.Line> full,List<LrcParser.Line> shortRows){
+    return window(shortRows) && span(full)>=Math.max(45000,span(shortRows)*3);
+  }
+  private static long span(List<LrcParser.Line> rows){
+    return rows.isEmpty()?0:rows.get(rows.size()-1).timeMs-rows.get(0).timeMs;
   }
 
   private static Object get(Object object,String name){
