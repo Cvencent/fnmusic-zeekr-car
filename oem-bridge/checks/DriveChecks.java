@@ -113,6 +113,21 @@ public final class DriveChecks extends Instrumentation {
     if(center.queryInfo()!=identity || center.number(31)!=0 || center.number(32)!=0)throw new AssertionError("playback handle or defaults");
     String icon=center.text(26);
     if(icon==null || icon.isEmpty())throw new AssertionError("missing application icon");
+    expect("current cover URI reaches playback info",()->b.vehicleInfo().hasCover() && !d.widePreferred);
+    float ratio=CarViewport.fit(2560,1248,1.25f);
+    if(ratio<1.9f || 1248/ratio<639 || CarViewport.fit(400,1200,1f)!=1f || CarViewport.fit(1200,500,1f)!=1f)throw new AssertionError("viewport scale");
+    android.net.Uri uri=center.cover();
+    if(uri==null || !"com.trim.music.oem.artwork".equals(uri.getAuthority()) || !"image/jpeg".equals(b.ctx.getContentResolver().getType(uri)))throw new AssertionError("missing JPEG");
+    try(java.io.InputStream stream=b.ctx.getContentResolver().openInputStream(uri)){
+      Bitmap image=BitmapFactory.decodeStream(stream);
+      if(image==null || image.getWidth()!=art.getWidth() || image.getHeight()!=art.getHeight())throw new AssertionError("bad shared art");
+      image.recycle();
+    }
+    byte[] bytes=android.util.Base64.decode(icon,android.util.Base64.NO_WRAP);
+    Bitmap logo=BitmapFactory.decodeByteArray(bytes,0,bytes.length);
+    if(logo==null || logo.getWidth()!=96 || logo.getHeight()!=96 || !"飞牛音乐".equals(center.text(25)) || !b.ctx.getPackageName().equals(center.text(27)) || center.number(44)!=b.ctx.getApplicationInfo().icon)throw new AssertionError("wrong expanded card identity");
+    logo.recycle();
+    result.append("expanded card: package, name, 96px PNG, resource, JPEG decoded OK\n");
     int base=center.published;
     center.readLyricsOnClock=true;
     for(int i=1;i<=8;i++){
@@ -211,14 +226,58 @@ public final class DriveChecks extends Instrumentation {
     // Deliberately use distinct art here. The network fixture supplies the same cover for every song.
     int warm=Color.rgb(233,83,36),cool=Color.rgb(21,96,211);
     runOnMainSync(()->testCover("warm",warm));
-    expect("first jacket and backdrop match",()->matchesCover("warm",warm));
+    expect("first jacket and backdrop match",()->matchesCover("warm",warm) && b.vehicleInfo().hasCover());
+    android.net.Uri warmUri=center.cover();
+    readFromDisplay(warmUri,warm);
     runOnMainSync(()->{testCover("skip",Color.GREEN);testCover("cool",cool);});
-    expect("rapid switch uses latest artwork",()->matchesCover("cool",cool));
+    expect("rapid switch uses latest artwork",()->matchesCover("cool",cool) && b.vehicleInfo().hasCover());
+    android.net.Uri coolUri=center.cover();
+    if(warmUri.equals(coolUri))throw new AssertionError("reused cover address");
+    readFromDisplay(coolUri,cool);
+    try(java.io.InputStream retired=b.ctx.getContentResolver().openInputStream(warmUri)){
+      throw new AssertionError("retired cover still readable");
+    }catch(java.io.FileNotFoundException expected){result.append("old cover retired OK\n");}
     long changedAt=SystemClock.elapsedRealtime();
     expect("previous artwork cannot return",()->SystemClock.elapsedRealtime()-changedAt>=1200 && matchesCover("cool",cool));
     runOnMainSync(()->metadata(true));
     expect("missing artwork clears old background",()->b.title.equals("海岸线") && d.currentArt==null && d.glass.album==null && !d.cover.spinning);
+    if(center.cover()!=null)throw new AssertionError("empty track has stale external cover");
+    java.io.File local=java.io.File.createTempFile("art-fixture-",".png",b.ctx.getCacheDir());
+    try{
+      Bitmap cached=Bitmap.createBitmap(128,96,Bitmap.Config.ARGB_8888);cached.eraseColor(warm);
+      try(java.io.FileOutputStream file=new java.io.FileOutputStream(local)){cached.compress(Bitmap.CompressFormat.PNG,100,file);}
+      cached.recycle();
+      runOnMainSync(()->session.setMetadata(new MediaMetadataCompat.Builder().putString(METADATA_KEY_MEDIA_ID,"local")
+          .putString(METADATA_KEY_TITLE,"local").putString(METADATA_KEY_ALBUM_ART_URI,local.getAbsolutePath()+".evicted")
+          .putString(METADATA_KEY_ART_URI,android.net.Uri.fromFile(local).toString()).build()));
+      expect("URI-only session artwork",()->matchesCover("local",warm) && b.vehicleInfo().hasCover());
+      android.net.Uri cachedUri=center.cover();
+      readFromDisplay(cachedUri,warm);
+      runOnMainSync(b::toggleCarMode);
+      expect("standard mode drops cover",()->b.standardMode() && !b.vehicleInfo().hasCover());
+      try(java.io.InputStream expired=b.ctx.getContentResolver().openInputStream(cachedUri)){
+        throw new AssertionError("cover still available in standard mode");
+      }catch(java.io.FileNotFoundException expected){result.append("standard mode retired old URI OK\n");}
+      runOnMainSync(()->testCover("standard",cool));
+      expect("standard mode retains local art",()->matchesCover("standard",cool) && !b.vehicleInfo().hasCover());
+      runOnMainSync(b::toggleCarMode);
+      expect("restore sharing without changing song",()->!b.standardMode() && b.vehicleInfo().hasCover() && matchesCover("standard",cool));
+    }finally{local.delete();}
     result.append("widget-series passed\n");
+  }
+  // On a disposable AVD, use a separate Android UID to exercise file transport.
+  // The test shell receives only a temporary read grant for a synthetic image.
+  void readFromDisplay(android.net.Uri uri,int color)throws Exception{
+    if(!Build.HARDWARE.matches("ranchu|goldfish") || uri==null || !uri.toString().matches("content://com[.]trim[.]music[.]oem[.]artwork/artwork/art-[a-f0-9-]{36}[.]jpg"))throw new AssertionError("fixture cover URI");
+    b.ctx.grantUriPermission("com.android.shell",uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    try(java.io.InputStream in=new ParcelFileDescriptor.AutoCloseInputStream(getUiAutomation().executeShellCommand("content read --uri "+uri))){
+      Bitmap photo=BitmapFactory.decodeStream(in);
+      if(photo==null || photo.getWidth()!=128 || photo.getHeight()!=96)throw new AssertionError("external JPEG decode");
+      int pixel=photo.getPixel(64,48);photo.recycle();
+      if(Math.abs(Color.red(pixel)-Color.red(color))+Math.abs(Color.green(pixel)-Color.green(color))+Math.abs(Color.blue(pixel)-Color.blue(color))>12)throw new AssertionError("wrong external image");
+      if(!CoverProvider.status(uri).contains("外部打开 1"))throw new AssertionError("missing external open");
+      result.append("separate UID decoded matching JPEG OK\n");
+    }finally{b.ctx.revokeUriPermission("com.android.shell",uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);}
   }
   void testCover(String name,int color){
     Bitmap image=Bitmap.createBitmap(128,96,Bitmap.Config.ARGB_8888);
@@ -812,7 +871,7 @@ public final class DriveChecks extends Instrumentation {
     int originalSize=b.overlay.prefs.getInt("lyricSize",100),originalHeight=b.overlay.params.height;
     try{
       runOnMainSync(()->{b.overlay.prefs.edit().putInt("lyricSize",140).apply();b.overlay.run();});
-      expect("overlay resized while playing",()->b.overlay.view!=null && b.overlay.params.height==Math.round(64*d.scale*1.4f));
+      expect("overlay resized while playing",()->b.overlay.view!=null && b.overlay.params.height==Math.round(64*b.overlay.lastScale*1.4f));
     }finally{runOnMainSync(()->{b.overlay.prefs.edit().putInt("lyricSize",originalSize).apply();b.overlay.run();});}
     expect("overlay size restored",()->b.overlay.view!=null && b.overlay.params.height==originalHeight);
     int oldY=b.overlay.params.y;
@@ -852,7 +911,7 @@ public final class DriveChecks extends Instrumentation {
     String key=args==null?"":args.getString("fixture","");
     if(key.matches("intent-controls|voice-album|voice-album-last|voice-history|voice-favorites|voice-downloads|voice-guards|voice-expiry|voice-chart|overlay-life|voice-background|session-probe"))extraFixture=key;
     originalTest=key.matches("original-wide|wide-controls|wide-source|wide-actions|wide-voice|wide-queue|wide-continuous|wide-settings|stream");
-    if(originalTest)playerCase=key;
+    if(originalTest || key.equals("split-safe"))playerCase=key;
     if(key.matches("player-tabs|overlay-player|card-refresh|loading|voice-resume|source-(all|recovery|manual|delayed|stuck|late|silent|slow|restore|race|cancel|denied|twice|return|replay|type|card|blocked|lost|expired|stall)")){protocolTest=true;playerCase=key;}
     if(key.equals("source-start")){protocolTest=true;sourceTest=true;}
     if(key.equals("cold-play") || key.equals("cold-widget")){centerTest=true;coldTest=true;widgetStart=key.equals("cold-widget");}
@@ -880,7 +939,7 @@ public final class DriveChecks extends Instrumentation {
     runOnMainSync(()->{
       d.root.removeCallbacks(c.watch);c.active=true;c.manual=false;c.mode=Cockpit.HOME;
       for(String label:new String[]{"最近播放","漫游","暮色公路\n旅人","海岸线\n北岸乐队","夜行列车\n旅人"})
-        home.items.add(new MusicSurface.Entry(-1,1,label,new Rect(0,0,0,d.dp(64)),false));
+        home.items.add(new MusicSurface.Entry(-1,1,label,new Rect(0,0,0,d.flutterPx(64)),false));
       // The real home may already have cached this row. Exercise both paths deterministically.
       result.append("home row initially cached=").append(c.listCovers.get(key)!=null).append('\n');
       c.listCovers.put(key,cached);
@@ -1144,7 +1203,7 @@ public final class DriveChecks extends Instrumentation {
       result.append("sleeves=").append(c.listCovers.size()).append(" children=").append(slot==null?-1:slot.getChildCount())
           .append(" flutter=").append(c.current.width).append('x').append(c.current.height).append(" batch=").append(c.covers!=null);
       if(old!=null)for(MusicSurface.Entry e:c.current.items)if(e.id==old.id){
-        int edge=d.dp(46),x=e.rect.left+d.dp(17),y=e.rect.centerY()-edge/2;
+        int edge=d.flutterPx(46),x=e.rect.left+d.flutterPx(17),y=e.rect.centerY()-edge/2;
         result.append(" initial=").append(old.rect).append(" settled=").append(e.rect)
             .append(" valid=").append(c.validCrop(c.current,e,new Rect(x,y,x+edge,y+edge)));
       }
@@ -1262,7 +1321,7 @@ public final class DriveChecks extends Instrumentation {
       if(modeTest && d!=null)runOnMainSync(()->{try{MusicSurface.Page p=d.cockpit.surface.snapshot();for(MusicSurface.Entry e:p.items)if(e.tap() && (e.rect.centerY()>p.height*.70 || e.label.contains(" · ")))result.append(e.rect.toShortString()+" "+e.label.replace('\n','|')+"\n");}catch(Exception ignored){}});
       if(modeTest && b!=null)result.append("mode="+b.modeIndex()+" busy="+b.queueBusy()+" title="+b.title+" widget="+center.widgetCode+" reply="+center.answer+" queue="+b.queue.size()+" events="+EventLog.recent()+"\n");
       if(voiceListTest && d!=null)runOnMainSync(()->{Cockpit c=d.cockpit;result.append("playlist mode="+c.mode+" detail="+c.detail+" answer="+center.answer+" title="+b.title+" published="+center.queueCount+" native="+b.queue.size()+" active="+b.activeId()+" busy="+b.queueBusy()+" requests="+center.requests+" status="+b.status+" events="+EventLog.recent()+"\n");for(MusicSurface.Entry e:c.current.items)if(!e.label.isEmpty())result.append(e.label.replace('\n','|')+" ");result.append("\n");});
-      if(centerTest && d!=null){Cockpit c=d.cockpit;result.append("widget="+center.widgetCode+" published="+center.title+" position="+b.position()+" state="+(b.state==null?-1:b.state.getState())+" source="+center.owner+" requests="+center.requests+" status="+b.status+" submitted="+c.submitted+" events="+EventLog.recent()+"\n");result.append("mode="+c.mode+" manual="+c.manual+" query="+c.query.getText()+" reply="+center.answer+" title="+b.title+" lyric="+b.liveLine+" rows="+c.tracks(c.current).size()+" queue="+b.queue.size()+"\n");for(MusicSurface.Entry row:c.tracks(c.current))result.append(row.label+"\n");shot("failure-center");}
+      if(centerTest && d!=null){Cockpit c=d.cockpit;result.append("widget="+center.widgetCode+" "+center.widgetMethod+" "+center.widgetMessage+" published="+center.title+" position="+b.position()+" state="+(b.state==null?-1:b.state.getState())+" source="+center.owner+" requests="+center.requests+" status="+b.status+" submitted="+c.submitted+" events="+EventLog.recent()+"\n");result.append("mode="+c.mode+" manual="+c.manual+" query="+c.query.getText()+" reply="+center.answer+" title="+b.title+" lyric="+b.liveLine+" rows="+c.tracks(c.current).size()+" queue="+b.queue.size()+"\n");for(MusicSurface.Entry row:c.tracks(c.current))result.append(row.label+"\n");shot("failure-center");}
       if(fixture && d!=null){Cockpit c=d.cockpit;result.append("title="+b.title+" playing="+b.playing()+" pending="+c.pendingPlay+" events="+EventLog.recent()+"\n");runOnMainSync(()->{for(MusicSurface.Entry e:c.current.items)if(e.label.matches("播放|暂停|随机"))result.append(e.label+" "+e.rect.toShortString()+" tap="+e.tap()+"\n");});result.append("mode="+c.mode+" goal="+c.goal+" steps="+c.steps+" original="+c.manual+" focused="+c.query.hasFocus()+" shown="+c.isShown()+" hostSearch="+c.current.search()+"\n");shot("failure22");}
       throw new AssertionError(label);
     }
@@ -1332,13 +1391,25 @@ public final class DriveChecks extends Instrumentation {
           com.cvencent.fnmusic.zeekr.car.media.LinkProtocolChecks.recovery(this,ctx,session.getController().getTransportControls(),open,result);
           result.append("source-recovery passed\n");code=Activity.RESULT_OK;return;
         }
-        String cases="delayed card type blocked lost replay stall manual late race silent restore stuck cancel denied twice return slow expired";
+        String cases="delayed card type blocked lost replay stall manual slow-manual late race silent restore stuck cancel denied twice return slow expired";
         for(String name:cases.split(" ")){
           com.cvencent.fnmusic.zeekr.car.media.LinkProtocolChecks.ownership(this,ctx,session.getController().getTransportControls(),open,"source-"+name,result);
         }
         result.append("source-all passed\n");code=Activity.RESULT_OK;return;
       }
-      layout.edit().putBoolean("officialLandscape",originalTest).commit();
+      if("split-safe".equals(playerCase)){
+        layout.edit().putBoolean("officialLandscape",false).commit();
+        ctx.startActivity(new Intent().setClassName(ctx,"com.trim.music.SplashActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        expect("narrow Flutter player above climate strip",()->{
+          b=OemBridge.live;d=b==null?null:b.screen;
+          if(d==null || d.cockpit==null || !d.cockpit.small || d.isShown() || d.cockpit.isShown() || !d.flutter.isShown())return false;
+          return d.insetBottom>0 && d.flutter.getHeight()>0 && d.flutter.getBottom()<=d.root.getHeight()-d.insetBottom
+              && d.flutter.getRight()<=d.root.getWidth()-d.insetRight;
+        });
+        code=Activity.RESULT_OK;return;
+      }
+      if("card-refresh".equals(playerCase))layout.edit().remove("officialLandscape").commit();
+      else layout.edit().putBoolean("officialLandscape",originalTest).commit();
       ctx.startActivity(new Intent().setClassName(ctx,"com.trim.music.SplashActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
       if(originalTest){
         getUiAutomation();

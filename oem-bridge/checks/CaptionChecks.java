@@ -16,7 +16,7 @@ final class CaptionChecks {
 
   private static boolean visible(LyricWindow w,String text){
     TextView v=w.view;
-    return v!=null && v.isAttachedToWindow() && v.isShown() && v.getWidth()>0 && v.getHeight()>0
+    return v!=null && w.visible() && v.isAttachedToWindow() && v.isShown() && v.getWidth()>0 && v.getHeight()>0
         && text.contentEquals(v.getText()) && (w.params.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)!=0;
   }
 
@@ -41,6 +41,9 @@ final class CaptionChecks {
     LyricWindow w=b.overlay;
     if(!Build.HARDWARE.matches("ranchu|goldfish") || !Settings.canDrawOverlays(b.ctx))
       throw new AssertionError("overlay-player needs a disposable AVD with SYSTEM_ALERT_WINDOW allowed");
+    android.util.DisplayMetrics panel=new android.util.DisplayMetrics();
+    panel.widthPixels=2560;panel.heightPixels=1440;panel.density=1;
+    if(LyricWindow.displayScale(panel)<1.6f)throw new AssertionError("low density 2K panel");
     boolean hadEnabled=w.prefs.contains("localOverlay"),enabled=w.enabled();
     boolean hadSplit=w.prefs.contains("overlayInPlayer"),split=w.inPlayer();
     try{
@@ -52,7 +55,7 @@ final class CaptionChecks {
       TextView initial=w.view;
       t.runOnMainSync(()->w.enable(b.screen.host,false));
       t.expect("independent mode removes foreground window",()->w.enabled() && !w.inPlayer() && w.foreground
-          && b.playing() && w.view==null && !initial.isAttachedToWindow());
+          && b.playing() && w.view==null && !initial.isAttachedToWindow() && w.status().contains("桌面"));
       if(!t.getUiAutomation().performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
         throw new AssertionError("HOME failed");
       t.expect("independent overlay on launcher",()->!w.foreground && !b.screen.host.hasWindowFocus()
@@ -62,9 +65,17 @@ final class CaptionChecks {
       t.expect("paused window detached",()->!b.playing() && w.view==null && !onHome.isAttachedToWindow() && w.enabled());
       t.runOnMainSync(()->b.controls.play());
       t.expect("resume restores timed line",()->b.playing() && visible(w,"第二段 · 山海之间"));
+      t.runOnMainSync(()->{
+        long next=b.position()/1000+2;
+        String stamp=String.format(java.util.Locale.ROOT,"[%02d:%02d.00]",next/60,next%60);
+        if(!b.setLyrics(stamp+TIMED))throw new AssertionError("timed intro fixture");
+        w.run();
+        if(w.view!=null || !w.status().contains("下一句"))throw new AssertionError("stale intro window");
+      });
+      t.expect("intro ends without another media callback",()->visible(w,TIMED));
       t.runOnMainSync(()->t.metadata(true));
       t.expect("track without lyrics clears timed text",()->b.id.equals("b") && b.lines.isEmpty() && w.view==null
-          && t.center.title.equals("海岸线") && t.center.lyric.isEmpty());
+          && w.status().contains("等待飞牛发送歌词") && t.center.title.equals("海岸线") && t.center.lyric.isEmpty());
 
       caption(t,FIRST,null);
       t.expect("live caption reaches window and vehicle",()->visible(w,FIRST) && b.artist.equals("北岸乐队")
@@ -115,9 +126,7 @@ final class CaptionChecks {
             && w.label().equals("待授权") && b.playing() && b.position()>before+500 && t.center.lyric.contains(TIMED));
       }finally{t.overlayAccess(true);}
       t.expect("overlay permission restored",()->Settings.canDrawOverlays(b.ctx));
-      // A local session does not emit periodic playback callbacks like the official player.
-      t.runOnMainSync(()->t.state(true));
-      t.expect("next playback callback restores permitted overlay",()->!w.foreground && visible(w,TIMED));
+      t.expect("regrant restores overlay without a playback callback",()->!w.foreground && visible(w,TIMED));
       TextView restored=w.view;
       t.runOnMainSync(()->restored.performLongClick());
       t.expect("long press disables local window only",()->!w.enabled() && !w.inPlayer() && w.view==null

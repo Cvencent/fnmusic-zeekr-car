@@ -101,9 +101,14 @@ final class CarCommands {
           long amount=Long.parseLong(seconds)*1000L;
           long target=op==0x4001000?0:op==0x4002000?b.position()+amount:op==0x4004000?Math.max(0,b.position()-amount):amount;
           if(target>=b.length){done.accept(false,"指定进度超出歌曲时长");return;}
+          android.support.v4.media.session.PlaybackStateCompat before=b.state;
           b.controls.seekTo(target);
           if(op==0x4001000 && !b.playing())b.controls.play();
-          confirmed=()->id.equals(b.id) && Math.abs(b.position()-target)<1800 && (op!=0x4001000 || b.playing());message="已调整进度";break;
+          // A delayed UI tick can overshoot the target even though the session
+          // already acknowledged it. Require a fresh sample from the same track.
+          confirmed=()->id.equals(b.id) && b.state!=null && b.state!=before && b.state.getPosition()>=0
+              && Math.abs(b.state.getPosition()-target)<1800 && (op!=0x4001000 || b.playing());
+          message="已调整进度";break;
         case 0x2000400:
           int value=q.getInt("modeType");
           if(value<0 || value>3)throw new IllegalArgumentException();
@@ -132,10 +137,18 @@ final class CarCommands {
       // The first HLS request also loads the track and creates the decoder.
       // Dispatch immediately. Only the asynchronous confirmation gets extra time.
       int generation=b.playGeneration();
-      long until=SystemClock.elapsedRealtime()+(firstPlay?20000:op==-2 ? 12000 : 5000);
-      b.main.postDelayed(new Runnable(){public void run(){
+      boolean transport=op==0x2000001 || op==0x2000002 || op==0x2002000 || op==0x4001000
+          || op==0x4002000 || op==0x4004000 || op==0x4020000;
+      long started=SystemClock.elapsedRealtime();
+      long until=started+(firstPlay?20000:op==-2?12000:transport?9000:5000);
+      b.main.postDelayed(new Runnable(){boolean sampled;public void run(){
         if(b.controls==null){done.accept(false,"播放服务已停止");return;}
-        if(firstPlay && generation!=b.playGeneration()){done.accept(false,"播放请求已取消");return;}
+        if(transport && generation!=b.playGeneration()){done.accept(false,"播放请求已取消");return;}
+        // Ask the same controller once if the main-thread callback is delayed.
+        // Never repeat the command or confirm merely because it was dispatched.
+        if(transport && !sampled && !confirmed.getAsBoolean() && SystemClock.elapsedRealtime()-started>=1200){
+          sampled=true;b.samplePlaybackState();
+        }
         if(op==-2 && (selection!=q || !currentQueue(q))){done.accept(false,"选歌请求已失效");return;}
         if(confirmed.getAsBoolean()){done.accept(true,message);return;}
         if(SystemClock.elapsedRealtime()>=until)done.accept(false,"尚未确认执行结果");else b.main.postDelayed(this,160);

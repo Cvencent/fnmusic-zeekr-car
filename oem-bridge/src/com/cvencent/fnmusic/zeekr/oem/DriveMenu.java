@@ -42,14 +42,16 @@ final class DriveMenu extends Dialog {
     LinearLayout row=d.row();row.setBackground(active?d.glass.surface(16,true):d.ripple(0,16));
     row.setPadding(d.dp(14),0,d.dp(14),0);row.setFocusable(true);row.setSelected(active);
     d.glass.press(row);row.setOnClickListener(v->{dismiss();action.run();});
-    TextView name=d.label(title,20,active?Cockpit.ACCENT:Deck.INK);row.addView(name,d.weight());
+    TextView name=d.label(title,20,active?Cockpit.ACCENT:Deck.INK);
+    name.setSingleLine(false);name.setEllipsize(null);row.addView(name,new LinearLayout.LayoutParams(0,-2,1));
     TextView state=d.label(value,18,Cockpit.ACCENT);state.setGravity(Gravity.CENTER_VERTICAL|Gravity.END);
-    row.addView(state,new LinearLayout.LayoutParams(-2,-1));
+    state.setSingleLine(false);state.setEllipsize(null);state.setVisibility(value.isEmpty()?View.GONE:View.VISIBLE);
+    row.addView(state,new LinearLayout.LayoutParams(-2,-2));
     if(rows.getChildCount()>0 && rows.getChildAt(rows.getChildCount()-1) instanceof LinearLayout){
       View line=new View(d.host);line.setBackgroundColor(0x20fff8f4);
       LinearLayout.LayoutParams lp=d.wide(1);lp.leftMargin=lp.rightMargin=d.dp(14);rows.addView(line,lp);
     }
-    rows.addView(row,d.wide(59));
+    rows.addView(row,new LinearLayout.LayoutParams(-1,-2));
   }
   void choose(String[] names,int selected,IntConsumer pick){
     for(int i=0;i<names.length;i++){
@@ -60,8 +62,23 @@ final class DriveMenu extends Dialog {
   private void fit(){
     int width=Math.min(d.dp(546),d.root.getWidth()-d.insetRight-d.dp(32));
     int limit=d.root.getHeight()-d.insetTop-d.insetBottom-d.dp(24);
-    if(width<=0 || limit<=0)return;
-    rows.measure(View.MeasureSpec.makeMeasureSpec(width-panel.getPaddingLeft()-panel.getPaddingRight(),View.MeasureSpec.EXACTLY),View.MeasureSpec.UNSPECIFIED);
+    if(width<=d.dp(80) || limit<=0)return;
+    panel.setPadding(d.dp(24),d.dp(12),d.dp(24),d.dp(20));
+    LinearLayout head=(LinearLayout)panel.getChildAt(0);head.setLayoutParams(d.wide(64));
+    d.size((TextView)head.getChildAt(0),25);d.size((TextView)head.getChildAt(1),19);
+    head.getChildAt(1).setLayoutParams(d.fixed(84,52));
+    int inner=width-panel.getPaddingLeft()-panel.getPaddingRight();
+    for(int i=0;i<rows.getChildCount();i++){
+      View child=rows.getChildAt(i);
+      if(child instanceof TextView)d.size((TextView)child,17);
+      if(!(child instanceof LinearLayout))continue;
+      LinearLayout row=(LinearLayout)child;
+      row.setMinimumHeight(d.dp(62));row.setPadding(d.dp(14),d.dp(9),d.dp(14),d.dp(9));
+      TextView name=(TextView)row.getChildAt(0),state=(TextView)row.getChildAt(1);
+      d.size(name,20);d.size(state,18);state.setPadding(d.dp(10),0,0,0);
+      state.setMaxWidth((inner-d.dp(28))/2);
+    }
+    rows.measure(View.MeasureSpec.makeMeasureSpec(inner,View.MeasureSpec.EXACTLY),View.MeasureSpec.UNSPECIFIED);
     Window window=getWindow();WindowManager.LayoutParams p=window.getAttributes();
     p.width=width;p.height=Math.min(limit,rows.getMeasuredHeight()+d.dp(64)+panel.getPaddingTop()+panel.getPaddingBottom());
     p.y=(d.insetTop-d.insetBottom)/2;p.x=-d.insetRight/2;window.setAttributes(p);

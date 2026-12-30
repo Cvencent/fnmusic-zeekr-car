@@ -61,21 +61,29 @@ public final class MockCenter {
   }
   static IBinder endpoint(IBinder cb,int op)throws RemoteException{Parcel p=call(cb,op,x->{});try{return p.readStrongBinder();}finally{p.recycle();}}
   static String field(IBinder cb,int op)throws RemoteException{Parcel p=call(cb,op,x->{});try{return p.readString();}finally{p.recycle();}}
+  public android.net.Uri cover()throws RemoteException{
+    Parcel reply=call(info,16,x->{});
+    try{return reply.readInt()==0?null:android.net.Uri.CREATOR.createFromParcel(reply);}
+    finally{reply.recycle();}
+  }
   public int number(int op)throws RemoteException{Parcel p=call(info,op,x->{});try{return p.readInt();}finally{p.recycle();}}
   public String text(int op)throws RemoteException{return field(info,op);}
   public volatile int widgetCode;
-  public volatile String widgetMethod="";
+  public volatile String widgetMethod="",widgetMessage="";
   final Binder widgetReply=new Binder(){
     {attachInterface(null,"com.zeekr.sdk.base.internal.IZeekrPlatformCallback");}
     protected boolean onTransact(int op,Parcel in,Parcel out,int flags){
       in.enforceInterface(getInterfaceDescriptor());require(op==1 && in.readInt()==1 && (flags&IBinder.FLAG_ONEWAY)!=0);
       String name=in.readString();byte[] bytes=in.createByteArray();
       require(bytes.length>=5 && bytes[0]==8 && bytes[3]==18 && in.createByteArray()==null);
+      int offset=4;
+      while(offset<bytes.length && (bytes[offset++]&128)!=0){}
+      widgetMessage=new String(bytes,offset,bytes.length-offset,java.nio.charset.StandardCharsets.UTF_8);
       widgetMethod=name;widgetCode=(bytes[1]&127)|((bytes[2]&127)<<7);return true;
     }
   };
   public boolean widget(int op,int screen,int value,String id)throws RemoteException{
-    widgetCode=0;widgetMethod="";
+    widgetCode=0;widgetMethod="";widgetMessage="";
     Parcel p=call(control,op,in->{in.writeInt(0);in.writeInt(screen);if(op>=45)in.writeInt(value);
       if(op==45)in.writeInt(1);if(op==47)in.writeString(id);in.writeStrongBinder(widgetReply);});
     try{return p.readInt()==1;}finally{p.recycle();}

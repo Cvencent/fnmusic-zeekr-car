@@ -31,7 +31,7 @@ final class MusicSurface {
     boolean has(String text){return named(text)!=null;}
     boolean tabs(){return has("首页") && has("媒体库") && has("设置");}
     boolean library(){return tabs() && (has("音乐库")||has("全部歌曲"));}
-    boolean home(){return tabs() && (has("飞牛音乐")||has("漫游")||has("最近添加歌曲")) && !library() && !has("退出登录");}
+    boolean home(){return tabs() && (has("飞牛音乐")||has("漫游")||has("最近添加专辑")||has("最近添加歌曲")) && !library() && !has("退出登录");}
     boolean search(){return editors==1 && has("取消");}
     boolean albums(){return has("新建歌单") && !tabs();}
     Entry action(String text){

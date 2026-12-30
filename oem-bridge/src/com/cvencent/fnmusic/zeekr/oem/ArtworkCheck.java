@@ -39,6 +39,29 @@ final class ArtworkCheck {
       }catch(IOException | RuntimeException unavailable){/* Other host builds can omit a reference. */}
     }
   }
+  // Some sessions supply only a path to an already downloaded image. Never
+  // forward the original URI, open a network URL or read outside the app cache.
+  Bitmap cached(Context ctx,String value){
+    if(value==null || value.isEmpty() || value.length()>4096)return null;
+    try{
+      android.net.Uri uri=android.net.Uri.parse(value);
+      if(uri.getScheme()!=null && !"file".equals(uri.getScheme()))return null;
+      String path=uri.getPath();
+      if(path==null || !path.startsWith("/"))return null;
+      java.io.File f=new java.io.File(path).getCanonicalFile();
+      String root=ctx.getCacheDir().getCanonicalPath()+java.io.File.separator;
+      if(!f.getPath().startsWith(root) || f.getPath().startsWith(root+"oem-artwork/") || !f.isFile() || f.length()>16*1024*1024)return null;
+      BitmapFactory.Options opts=new BitmapFactory.Options();opts.inJustDecodeBounds=true;
+      BitmapFactory.decodeFile(f.getPath(),opts);
+      if(opts.outWidth<8 || opts.outHeight<8 || opts.outWidth>16384 || opts.outHeight>16384)return null;
+      opts.inJustDecodeBounds=false;opts.inSampleSize=1;
+      while(Math.max(opts.outWidth,opts.outHeight)/opts.inSampleSize>1024)opts.inSampleSize*=2;
+      Bitmap decoded=BitmapFactory.decodeFile(f.getPath(),opts);
+      if(usable(ctx,decoded))return decoded;
+      if(decoded!=null)decoded.recycle();
+    }catch(IOException | RuntimeException unavailable){ /* The official cache can be evicted. */ }
+    return null;
+  }
   boolean usable(Context ctx,Bitmap image){
     if(image==null || image.isRecycled() || image.getWidth()<8 || image.getHeight()<8)return false;
     try{

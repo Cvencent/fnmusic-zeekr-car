@@ -36,7 +36,7 @@ public final class CarMediaLink implements AutoCloseable {
     void run(int semantic, JSONObject args, java.util.function.BiConsumer<Boolean,String> result);
   }
   public Commands commands;
-  public Runnable sourceLost;
+  public Runnable sourceLost,sourceGranted;
   public void ifOwner(Runnable action){
     Link active=link;
     if(active==null || !active.ready || closed)return;
@@ -175,6 +175,7 @@ public final class CarMediaLink implements AutoCloseable {
   private final String identity;
   private volatile String ownership="尚未申请飞牛音源";
   public String ownership(){return ownership;}
+  public boolean sourceUnavailable(){Link active=link;return active!=null && active.lost;}
   public boolean registered(){Link active=link;return active!=null && active.current() && active.ready;}
   // An explicit diagnostic read must not claim, resume or pause anything.
   public void inspectOwner(Consumer<String> result){
@@ -198,7 +199,8 @@ public final class CarMediaLink implements AutoCloseable {
         +"\n上次归属查询 "+active.lastQuery+" · 上次切源通知 "+active.lastSelectionReport
         +"\n接收卡片 "+active.pushes+" · 确认后 "+active.selectedPushes+" · 主动查询 "+active.pulls.get()
         +"\n中心读取 "+active.centerReads.get()+" · 系统转读 "+active.systemReads.get()
-        +" · 拒绝 "+active.denied.get()+" · 读歌词 "+active.lyricReads.get()+"（非空 "+active.nonemptyReads.get()+"）";
+        +" · 拒绝 "+active.denied.get()+" · 读歌词 "+active.lyricReads.get()+"（非空 "+active.nonemptyReads.get()+"）"
+        +"\n图标读取 "+active.imageReads.get(26)+" · 资源号 "+active.imageReads.get(44)+" · 封面地址 "+active.imageReads.get(16);
   }
   // Only explicit player starts may reassert a grant made before audio was ready.
   public void playingSoon(){
@@ -215,10 +217,26 @@ public final class CarMediaLink implements AutoCloseable {
     final long length, position, stamp;
     final boolean playing;
     final Uri cover;
+    public boolean hasCover(){return cover!=null;}
     long activeId=-1,actions;
     int mode;
     boolean canFavorite,favorite,canMode,live;
     public Info liveLyrics(boolean value){live=value;return this;}
+    private float speed=1f;
+    private java.util.List<com.cvencent.fnmusic.zeekr.car.fnos.LrcParser.Line> lines=java.util.Collections.emptyList();
+    public Info timing(java.util.List<com.cvencent.fnmusic.zeekr.car.fnos.LrcParser.Line> timeline,float rate){
+      lines=timeline;
+      if(rate>0 && rate<=8f)speed=rate;
+      return this;
+    }
+    // Wake the display near the next line while leaving both the clock and the LRC unchanged.
+    long nextTick(long pos){
+      if(!playing || live || lines.isEmpty() || (length>0 && pos>=length))return 1000;
+      int lo=0,hi=lines.size();
+      while(lo<hi){int mid=(lo+hi)>>>1;if(lines.get(mid).timeMs<=pos+300)lo=mid+1;else hi=mid;}
+      if(lo==lines.size())return 1000;
+      return Math.max(40,Math.min(1000,(long)Math.ceil((lines.get(lo).timeMs-pos-300)/speed)));
+    }
     String translation="";
     public Info session(long active,long allowed,int playMode,boolean modes,boolean likes,boolean liked,String translated){
       activeId=active;actions=allowed;mode=playMode;canMode=modes;canFavorite=likes;favorite=liked;
@@ -255,7 +273,7 @@ public final class CarMediaLink implements AutoCloseable {
           && canFavorite==other.canFavorite && favorite==other.favorite;
     }
     long elapsed() {
-      long p = position + (playing ? SystemClock.elapsedRealtime() - stamp : 0);
+      long p = position + (playing ? (long)((SystemClock.elapsedRealtime() - stamp)*speed) : 0);
       return Math.max(0, length > 0 ? Math.min(p, length) : p);
     }
   }
@@ -277,16 +295,25 @@ public final class CarMediaLink implements AutoCloseable {
   }
   private volatile String appIcon="";
   private void loadIcon(){
+    // Prefer the host resource, including on launchers with a stale icon cache.
+    if(!encodeIcon(true) && !encodeIcon(false))EventLog.log("OEM","车机图标不可用");
+  }
+  private boolean encodeIcon(boolean direct){
     android.graphics.Bitmap bitmap=null;
     try{
-      android.graphics.drawable.Drawable icon=ctx.getApplicationInfo().loadIcon(ctx.getPackageManager()).mutate();
+      android.graphics.drawable.Drawable icon=direct?ctx.getResources().getDrawable(ctx.getApplicationInfo().icon,null)
+          :ctx.getApplicationInfo().loadIcon(ctx.getPackageManager());
+      if(icon==null)return false;
+      icon=icon.mutate();
       bitmap=android.graphics.Bitmap.createBitmap(96,96,android.graphics.Bitmap.Config.ARGB_8888);
       int w=Math.max(1,icon.getIntrinsicWidth()),h=Math.max(1,icon.getIntrinsicHeight());
       float scale=96f/Math.max(w,h);int dx=(96-Math.round(w*scale))/2,dy=(96-Math.round(h*scale))/2;
       icon.setBounds(dx,dy,96-dx,96-dy);icon.draw(new android.graphics.Canvas(bitmap));
       ByteArrayOutputStream png=new ByteArrayOutputStream();
-      if(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,png))appIcon=android.util.Base64.encodeToString(png.toByteArray(),android.util.Base64.NO_WRAP);
-    }catch(RuntimeException ex){EventLog.log("OEM","车机图标不可用");}
+      if(!bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,png) || png.size()==0)return false;
+      appIcon=android.util.Base64.encodeToString(png.toByteArray(),android.util.Base64.NO_WRAP);
+      return true;
+    }catch(RuntimeException ex){return false;}
     finally{if(bitmap!=null)bitmap.recycle();}
   }
 
@@ -490,7 +517,8 @@ public final class CarMediaLink implements AutoCloseable {
   // A transferred PlaybackInfo handle is never a client, token or queue capability.
   static boolean displayField(int field){
     switch(field){
-      case 2:case 3:case 4:case 7:case 9:case 11:case 12:case 25:case 27:case 42:return true;
+      case 2:case 3:case 4:case 7:case 9:case 11:case 12:case 16:case 25:case 26:case 27:case 42:case 44:return true;
+      case 5:case 6:case 14:case 35:case 38:case 54:return true; // translated lyric fields
       default:return false;
     }
   }
@@ -499,18 +527,53 @@ public final class CarMediaLink implements AutoCloseable {
         && (app.flags & (ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0
         && ("com.android.systemui".equals(app.packageName) || app.packageName.equals(home));
   }
-  private boolean trustedDisplay(int uid){
+  // Android checks the URI grant against the UID of the process decoding the image.
+  // A grant to Media Center alone does not cover a SystemUI or Home image loader.
+  public static java.util.Set<String> coverReaders(Context ctx){
     PackageManager pm=ctx.getPackageManager();
+    java.util.Set<String> readers=new java.util.LinkedHashSet<>();
+    try{
+      ApplicationInfo app=pm.getApplicationInfo(CENTER,0);
+      if(!app.enabled || (app.flags & (ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))==0)return readers;
+      readers.add(CENTER);
+    }catch(PackageManager.NameNotFoundException | RuntimeException absent){return readers;}
+    String home=systemHome(pm);
+    for(String pkg:new String[]{"com.android.systemui",home}){
+      if(pkg==null)continue;
+      try{
+        ApplicationInfo app=pm.getApplicationInfo(pkg,0);
+        if(displayApp(app.uid,app,home) && displayUid(pm,app.uid,home,pkg))readers.add(pkg);
+      }catch(PackageManager.NameNotFoundException | RuntimeException absent){ /* Optional display. */ }
+    }
+    return readers;
+  }
+  private static String systemHome(PackageManager pm){
+    try{
+      ResolveInfo resolved=pm.resolveActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),PackageManager.MATCH_DEFAULT_ONLY);
+      if(resolved!=null && resolved.activityInfo!=null && !"android".equals(resolved.activityInfo.packageName))return resolved.activityInfo.packageName;
+    }catch(RuntimeException absent){ /* SystemUI can still display the expanded card. */ }
+    return null;
+  }
+  // Some builds bundle Home and SystemUI under one UID. Every package under
+  // that UID must independently qualify, even for a single-file read grant.
+  static boolean displayGroup(int uid,ApplicationInfo[] apps,String home){
+    if(apps==null || apps.length==0 || apps.length>2)return false;
+    for(ApplicationInfo app:apps)if(!displayApp(uid,app,home))return false;
+    return apps.length==1 || !apps[0].packageName.equals(apps[1].packageName);
+  }
+  private static boolean displayUid(PackageManager pm,int uid,String home,String required){
     try{
       String[] names=pm.getPackagesForUid(uid);
-      if(names==null || names.length!=1)return false;
-      ApplicationInfo app=pm.getApplicationInfo(names[0],0);
-      if(displayApp(uid,app,null))return true;
-      ResolveInfo home=pm.resolveActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
-          PackageManager.MATCH_DEFAULT_ONLY);
-      return home!=null && home.activityInfo!=null && !"android".equals(home.activityInfo.packageName)
-          && displayApp(uid,app,home.activityInfo.packageName);
+      if(names==null || names.length==0 || names.length>2)return false;
+      if(required!=null && !java.util.Arrays.asList(names).contains(required))return false;
+      ApplicationInfo[] apps=new ApplicationInfo[names.length];
+      for(int i=0;i<names.length;i++)apps[i]=pm.getApplicationInfo(names[i],0);
+      return displayGroup(uid,apps,home);
     }catch(PackageManager.NameNotFoundException | RuntimeException unavailable){return false;}
+  }
+  private boolean trustedDisplay(int uid){
+    PackageManager pm=ctx.getPackageManager();
+    return displayUid(pm,uid,systemHome(pm),null);
   }
 
   private final class Link {
@@ -524,6 +587,7 @@ public final class CarMediaLink implements AutoCloseable {
     volatile boolean checkOnPlayback;
     boolean canPublish(){return current() && ready && claimed && !lost && !checkOnPlayback;}
     volatile boolean sendingSource,sendingCard;
+    final java.util.concurrent.atomic.AtomicIntegerArray imageReads=new java.util.concurrent.atomic.AtomicIntegerArray(45);
     final java.util.concurrent.atomic.AtomicInteger centerReads=new java.util.concurrent.atomic.AtomicInteger();
     final java.util.concurrent.atomic.AtomicInteger systemReads=new java.util.concurrent.atomic.AtomicInteger();
     final java.util.concurrent.atomic.AtomicInteger denied=new java.util.concurrent.atomic.AtomicInteger();
@@ -573,9 +637,13 @@ public final class CarMediaLink implements AutoCloseable {
     private volatile String lastQuery="未查询",lastSelectionReport="未收到";
     private synchronized void confirmOwner(){
       if(lost)return;
-      if(!confirmedOwner)++grantEpoch;
+      boolean changed=!confirmedOwner;
+      if(changed)++grantEpoch;
       confirmedOwner=true;checkOnPlayback=false;
       ownership="系统当前音源为飞牛";
+      if(changed && sourceGranted!=null)main.post(()->{
+        if(current() && confirmedOwner && !lost && sourceGranted!=null)sourceGranted.run();
+      });
     }
     private int attemptedGrant=-1,refreshSerial;
     private void refreshGrant(){refreshGrant(false);}
@@ -735,7 +803,10 @@ public final class CarMediaLink implements AutoCloseable {
             if(!direct && in.dataAvail()!=0){denied.incrementAndGet();return false;}
             boolean handled=dispatch.accept(code, in, out);
             if(this==playbackInfo){
-              if(handled)(direct?centerReads:systemReads).incrementAndGet();
+              if(handled){
+                (direct?centerReads:systemReads).incrementAndGet();
+                if(code==16 || code==26 || code==44)imageReads.incrementAndGet(code);
+              }
               else denied.incrementAndGet();
             }
             return handled;
@@ -902,7 +973,7 @@ public final class CarMediaLink implements AutoCloseable {
         if (selectionDeadline != 0) activate();
         else if (attempt==1 && latest.playing) publish(true);
         else if (!latest.id.isEmpty() && reconcileOwner(cancelGeneration)) refreshGrant();
-        worker.postDelayed(tick, 1000);
+        scheduleClock();
         if (current()) registerVoice();
       } catch (Exception e) {
         fail("音源登记失败 · 暂未确认音源");
@@ -916,9 +987,19 @@ public final class CarMediaLink implements AutoCloseable {
             if (!current() || !ready) return;
             if (selectionDeadline != 0) activate();
             if (latest.playing && canPublish())clock();
-            worker.postDelayed(this, 1000);
+            else scheduleClock();
           }
         };
+    private void scheduleClock(){Info now=latest;scheduleClock(now,now.elapsed(),0);}
+    private void scheduleClock(Info sentInfo,long position,long elapsed){
+      worker.removeCallbacks(tick);
+      if(!current() || !ready)return;
+      Info now=latest;
+      // Compute from the position actually sent. A slow Binder call may have
+      // crossed a lyric boundary before returning to the worker.
+      long delay=now==sentInfo?Math.max(40,now.nextTick(position)-elapsed):now.nextTick(now.elapsed());
+      worker.postDelayed(tick,canPublish()?delay:1000);
+    }
 
     // Some receivers discard the type and the queue when their card reopens.
     // Restore the type before the card without taking another player's source.
@@ -1005,8 +1086,9 @@ public final class CarMediaLink implements AutoCloseable {
     }
     private void verifyOwner(int serial,int generation,boolean retried,int read){
       // While paused, a silent selection may complete after both early reads.
-      // Limit observation to 0.9 / 1.8 / 3.6 / 7.2 s. A playing retry stays short.
-      boolean finalRead=read>=(retried?1:3);
+      // One final read at 14.4 s accommodates a slow manual handoff. It cannot
+      // renew a paused request. A playing retry stays short (0.9 / 1.8 s).
+      boolean finalRead=read>=(retried?1:4);
       if(!current() || !ready || lost || !claimed || serial!=claimSerial || generation!=cancelGeneration)return;
       int epoch=ownerEpoch;
       String actual=ownerName();
@@ -1038,13 +1120,15 @@ public final class CarMediaLink implements AutoCloseable {
       else if(!finalRead)worker.postDelayed(()->verifyOwner(serial,generation,retried,read+1),900L<<read);
     }
     private void clock(){
+      Info now=latest;
+      long started=SystemClock.elapsedRealtime(),position=now.elapsed();
       try{
-        if(!send(11,p->p.writeLong(latest.elapsed())))throw new RemoteException();
+        if(!send(11,p->p.writeLong(position)))throw new RemoteException();
         clockFailed=false;
       }catch(Exception e){
         if(!clockFailed)EventLog.log("OEM","进度上报失败，保留播放和小窗控制");
         clockFailed=true;
-      }
+      }finally{scheduleClock(now,position,SystemClock.elapsedRealtime()-started);}
     }
     void publish(boolean select){publish(select,false);}
     void publish(boolean select,boolean flushLyrics) {

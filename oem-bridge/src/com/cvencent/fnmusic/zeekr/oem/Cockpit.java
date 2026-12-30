@@ -189,27 +189,29 @@ final class Cockpit extends FrameLayout {
   LinearLayout.LayoutParams wrap(){return new LinearLayout.LayoutParams(-1,-2);}
   LinearLayout.LayoutParams box(int w,int h){return new LinearLayout.LayoutParams(u(w),u(h));}
   LinearLayout.LayoutParams line(int h){return new LinearLayout.LayoutParams(-1,u(h));}
-  void font(TextView t,int n){d.size(t,u(n)/d.scale);}
+  void font(TextView t,int n){d.size(t,u(n)/d.uiScale);}
   TextView text(String s,int n,int color){TextView t=d.label(s,16,color);font(t,n);return t;}
   void resize(boolean minimal){
     small=minimal;int w=d.root.getWidth(),h=d.root.getHeight();
     if(small || d.full){show();return;}
     int available=h-d.insetTop-d.insetBottom, width=w-d.insetRight;
     if(width!=lastWidth||available!=lastHeight){lastWidth=width;lastHeight=available;fingerprint="";}
-    unit=Math.round(100*Math.max(d.scale*.88f,Math.min(d.scale*1.55f,Math.min(width/1160f,available/645f))));
+    unit=Math.round(100*d.uiScale);
+    loading.getLayoutParams().height=u(5);
+    query.setPadding(u(20),0,u(16),0);
     boolean tight=available<u(520)||width<u(980);
     int rw=u(tight?94:154),bh=u(tight?68:90),top=d.insetTop+u(tight?1:12),bottom=d.insetBottom;
     root.setPadding(0,top,d.insetRight,bottom);rail.setLayoutParams(new LinearLayout.LayoutParams(rw,-1));rail.setPadding(u(9),u(6),u(9),u(6));
     rail.getChildAt(0).setLayoutParams(box(52,tight?0:70));
     for(View v:nav){LinearLayout item=(LinearLayout)v;item.getChildAt(0).setVisibility(tight?GONE:VISIBLE);item.getChildAt(0).setLayoutParams(box(24,24));item.getChildAt(1).setLayoutParams(box(62,46));font((TextView)item.getChildAt(1),19);}
-    original.setLayoutParams(line(tight?45:62));font(original,16);
+    original.setLayoutParams(line(tight?48:62));font(original,19);
     main.setPadding(u(16),0,u(30),u(12));int headerHeight=u(tight?60:86);header.setLayoutParams(line(tight?60:86));
     font(heading,tight?26:33);font(sub,16);
     ww=w-rw-u(46)-d.insetRight;hh=h-top-bottom-headerHeight-bh-d.dp(4)-u(12);
     LinearLayout.LayoutParams strip=new LinearLayout.LayoutParams(-1,bh);strip.setMargins(u(14),0,u(14),0);bar.setLayoutParams(strip);
     LinearLayout.LayoutParams track=d.wide(4);track.setMargins(u(44),0,u(44),0);meter.setLayoutParams(track);
     bar.setPadding(u(16),0,u(16),0);
-    int room=available-bh-d.dp(4)-(top-d.insetTop)-u(tight?57:144);
+    int room=available-bh-d.dp(4)-(top-d.insetTop)-u(tight?60:144);
     int space=Math.max(0,(room/4-u(68))/2);
     for(View v:nav){LinearLayout.LayoutParams pos=new LinearLayout.LayoutParams(-1,0,1);pos.setMargins(0,space,0,space);v.setLayoutParams(pos);}
     int edge=tight?49:61;thumb.setLayoutParams(box(edge,edge));((View)song.getParent()).setPadding(u(16),0,u(12),0);font(song,19);font(by,15);
@@ -661,7 +663,7 @@ final class Cockpit extends FrameLayout {
             Entry found=null;
             StringBuilder cards=new StringBuilder();
             if(current.albums() && current.editors==0 && !current.has("对话框"))for(Entry e:current.items){
-              if(!e.tap() || e.edit || e.rect.height()<=d.dp(82) || e.label.isEmpty() || e.label.equals("新建歌单") || e.label.equals("歌单"))continue;
+              if(!e.tap() || e.edit || e.rect.height()<=d.flutterPx(82) || e.label.isEmpty() || e.label.equals("新建歌单") || e.label.equals("歌单"))continue;
               String name=e.title();
               if(name.isEmpty())continue;
               cards.append(e.id).append(':').append(name).append('\n');
@@ -870,7 +872,7 @@ final class Cockpit extends FrameLayout {
     ArrayList<Entry> rows=recent(tracks(p),false);
     TextView recent=text(p.has("最近播放")&&rows.size()>0?"最近播放":"最近添加",22,INK);recent.setTypeface(Typeface.DEFAULT_BOLD);col.addView(recent,line(hh<u(380)?42:64));
     if(rows.isEmpty()){col.addView(action("打开曲库选歌",v->go(LIB),false),line(56));return;}
-    grid(col,rows,ww>u(820)?3:2,false,null);
+    grid(col,rows,ww>u(820)*d.fontPercent/100?3:2,false,null);
   }
   static final String[] CATEGORIES={"全部歌曲","全部歌手","全部专辑","全部风格","文件夹","歌单","收藏","最近播放","已下载"};
   void library(Page p){
@@ -910,13 +912,13 @@ final class Cockpit extends FrameLayout {
   }
   ArrayList<Entry> tracks(Page p){
     ArrayList<Entry> result=new ArrayList<>();
-    for(Entry e:p.items){if(!e.tap()||e.edit||e.label.isEmpty()||e.rect.height()<d.dp(42)||e.rect.height()>d.dp(132))continue;
+    for(Entry e:p.items){if(!e.tap()||e.edit||e.label.isEmpty()||e.rect.height()<d.flutterPx(42)||e.rect.height()>d.flutterPx(132))continue;
       if(e.label.contains("\n") && !e.title().matches("歌曲|歌手|专辑|歌单|单曲|综合") && e.label.split("\n").length<=4)result.add(e);
     }return result;
   }
   void sets(Page p){
     LinearLayout col=section();ArrayList<Entry> rows=new ArrayList<>();
-    for(Entry e:p.items)if(e.tap() && e.rect.height()>d.dp(82) && !e.label.isEmpty() && !e.label.equals("歌单"))rows.add(e);
+    for(Entry e:p.items)if(e.tap() && e.rect.height()>d.flutterPx(82) && !e.label.isEmpty() && !e.label.equals("歌单"))rows.add(e);
     if(rows.isEmpty())col.addView(action("查看或新建歌单",v->nativePage(),false),line(60));
     else grid(col,rows,ww>u(800)?4:2,true,p.scroll);
   }
@@ -945,7 +947,7 @@ final class Cockpit extends FrameLayout {
       if(next!=SETS)return true;
       Entry card=null;
       for(Entry e:p.items){
-        if(!e.tap() || e.rect.height()<=d.dp(82) || !restoreTitle.equals(e.title()) || e.label.equals("新建歌单"))continue;
+        if(!e.tap() || e.rect.height()<=d.flutterPx(82) || !restoreTitle.equals(e.title()) || e.label.equals("新建歌单"))continue;
         if(card!=null){pendingPlay="";d.b.toast("存在同名歌单，请手动选择");return false;}
         card=e;
       }
@@ -957,7 +959,7 @@ final class Cockpit extends FrameLayout {
     Entry button=p.collectionAction(pendingPlay);
     Entry scroll=p.scroll;
     boolean back=scroll!=null && (scroll.actions&32)!=0;
-    boolean visible=button!=null && button.rect.top>=d.dp(48) && (restoreTitle.isEmpty() || p.has(restoreTitle));
+    boolean visible=button!=null && button.rect.top>=d.flutterPx(48) && (restoreTitle.isEmpty() || p.has(restoreTitle));
     String frame=(visible?button.id+"/"+button.rect.toShortString():"-")+"/"+(scroll==null?"":scroll.id+"/"+scroll.actions)+"/"+p.listOffset;
     if(!frame.equals(restoreFrame)){restoreFrame=frame;restoreStable=now;return true;}
     if(now-restoreStable<150)return true;
@@ -1005,8 +1007,8 @@ final class Cockpit extends FrameLayout {
         FrameLayout art=sleeve(detail.isEmpty()?requested:detail,2);left.addView(art,new LinearLayout.LayoutParams(edge,edge));
         detailSlot=art;
         if(detailArt!=null)showArtwork(art,detailArt,false);
-        else if(albumName!=null && albumName.rect.top>d.dp(255)){
-          int side=Math.min(p.width/2,albumName.rect.top-d.dp(124));copyCover(albumName,art,(p.width-side)/2,albumName.rect.top-d.dp(18)-side,side,400);
+        else if(albumName!=null && albumName.rect.top>d.flutterPx(255)){
+          int side=Math.min(p.width/2,albumName.rect.top-d.flutterPx(124));copyCover(albumName,art,(p.width-side)/2,albumName.rect.top-d.flutterPx(18)-side,side,400);
         }
       }
       TextView name=text(detail.isEmpty()?requested:detail,24,INK);name.setGravity(Gravity.CENTER);name.setTypeface(Typeface.DEFAULT_BOLD);left.addView(name,line(48));
@@ -1060,7 +1062,8 @@ final class Cockpit extends FrameLayout {
       if(!albums && !set)cover(e,image);
       else if(albums)playlistCover(e,image);
       LinearLayout meta=d.col();meta.setGravity(Gravity.CENTER_VERTICAL);meta.setPadding(albums?u(6):u(16),albums?u(7):0,0,0);cell.addView(meta,albums?new LinearLayout.LayoutParams(edge,u(66)):d.weight());
-      TextView name=text(e.title(),19,INK);if(!set){displayed.put(name,e);artSlots.put(name,image);}name.setTypeface(Typeface.DEFAULT_BOLD);meta.addView(name,line(29));meta.addView(text(e.sub(),15,DIM),line(24));
+      TextView name=text(e.title(),19,INK);if(!set){displayed.put(name,e);artSlots.put(name,image);}name.setTypeface(Typeface.DEFAULT_BOLD);
+      meta.addView(name,wrap());meta.addView(text(e.sub(),15,DIM),wrap());
       cell.setOnClickListener(v->{if(set)requested=e.title();tap(e);});row.addView(cell,d.weight());
     }
     if(row!=null)while(row.getChildCount()<columns)row.addView(new View(getContext()),d.weight());
@@ -1094,9 +1097,9 @@ final class Cockpit extends FrameLayout {
       }
       slot.setTag(key);
     }
-    if(mode==SEARCH||e.rect.height()<d.dp(60))return;
-    int edge=d.dp(46);
-    copyCover(e,slot,e.rect.left+d.dp(17),e.rect.centerY()-edge/2,edge,100);
+    if(mode==SEARCH||e.rect.height()<d.flutterPx(60))return;
+    int edge=d.flutterPx(46);
+    copyCover(e,slot,e.rect.left+d.flutterPx(17),e.rect.centerY()-edge/2,edge,100);
   }
   void showArtwork(FrameLayout slot,Bitmap bmp,boolean animate){
     ImageView art=new ImageView(getContext());art.setImageBitmap(bmp);art.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -1104,9 +1107,9 @@ final class Cockpit extends FrameLayout {
   }
   boolean clearCrop(Page page,Entry entry,Rect area){
     // Flutter keeps rows under its pinned toolbar in the semantics tree.
-    if(area.top<d.dp(80) || area.bottom>page.height-d.dp(88))return false;
+    if(area.top<d.flutterPx(80) || area.bottom>page.height-d.flutterPx(88))return false;
     Entry back=page.back();
-    if(back!=null && area.top<back.rect.bottom+d.dp(10))return false;
+    if(back!=null && area.top<back.rect.bottom+d.flutterPx(10))return false;
     for(Entry other:page.items){
       if(other.id==entry.id || !other.tap() || other.rect.width()>page.width*.4f)continue;
       if(Rect.intersects(other.rect,area))return false;

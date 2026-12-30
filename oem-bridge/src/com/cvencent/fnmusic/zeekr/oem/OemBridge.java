@@ -106,12 +106,23 @@ public final class OemBridge {
           (!listArt && !key.isEmpty() && key.equals(artworkKey) && edge(image)==edge(previous))))continue;
       choices.add(image);
     }
-    if(choices.isEmpty())return;
+    LinkedHashSet<String> cached=new LinkedHashSet<>();
+    if(previous==null || listArt){
+      for(String field:new String[]{METADATA_KEY_ALBUM_ART_URI,METADATA_KEY_ART_URI,METADATA_KEY_DISPLAY_ICON_URI}){
+        String value=field(metadata,field);
+        if(value.startsWith("file:/") || value.startsWith("/"))cached.add(value);
+      }
+    }
+    if(choices.isEmpty() && cached.isEmpty())return;
     int sequence=++artSequence;
     io.execute(()->{
       if(sequence!=artSequence)return;
       Bitmap best=null;
       for(Bitmap image:choices)if((best==null || edge(image)>edge(best)) && artworkCheck.usable(ctx,image))best=image;
+      for(String local:cached){
+        if(best!=null || sequence!=artSequence)break;
+        best=artworkCheck.cached(ctx,local);
+      }
       if(best==null)return;
       final Bitmap candidate=best;
       try{if(previous!=null && !previous.isRecycled() && candidate.sameAs(previous))return;}catch(RuntimeException unreadable){}
@@ -237,7 +248,7 @@ public final class OemBridge {
         if (live.screen != null && live.screen.getContext() == a) live.screen = null;
       }
       public void onActivityStarted(Activity a) {if(a.getClass().getName().equals("com.trim.music.MainActivity")){live.overlay.foreground=true;live.overlay.run();}}
-      public void onActivityResumed(Activity a) {if(a.getClass().getName().equals("com.trim.music.MainActivity"))live.overlay.run();}
+      public void onActivityResumed(Activity a) {if(a.getClass().getName().equals("com.trim.music.MainActivity"))live.overlay.resumed();}
       public void onActivityPaused(Activity a) {}
       public void onActivityStopped(Activity a) {if(live.screen!=null && live.screen.host==a){live.overlay.foreground=false;live.overlay.run();}}
       public void onActivitySaveInstanceState(Activity a, Bundle b) {}
@@ -261,10 +272,11 @@ public final class OemBridge {
   }
   private int playSerial;
   int playGeneration(){return playSerial;}
-  private boolean standard;
+  private volatile boolean standard;
   private String playNote="";
   private long noteUntil;
   boolean standardMode(){return standard;}
+  boolean overlaySourceLost(){return !standard && link!=null && link.sourceUnavailable();}
   void inspectSource(java.util.function.Consumer<String> show){
     CarMediaLink active=link;
     if(active!=null && !standard)active.inspectOwner(result->{if(active==link && !standard)show.accept(result);});
@@ -275,7 +287,8 @@ public final class OemBridge {
         state.getState()==STATE_ERROR?"播放器错误 "+state.getErrorCode():state.getState()==STATE_BUFFERING?"缓冲中":title.isEmpty()?"还未选择曲目":"已暂停";
     String card=link==null?"":link.cardReport();
     return (card.isEmpty()?source+"\n":"")+status+"\n"+transport+"    队列 "+queue.size()+" 首    "+lyricsStatus()
-        +card+"\n封面 "+(art==null?"暂无":listArt?"曲库缩略图":"播放器")+" · 进度 "+position()/1000+" 秒"
+        +card+"\n封面 "+(art==null?"暂无":listArt?"曲库缩略图":"播放器")+" · "+CoverProvider.status(cover)+" · 进度 "+position()/1000+" 秒"
+        +"\n悬浮歌词 · "+overlay.status()
         +"\n本次运行点播提交 "+touchDispatches+" 次 · 已略过后台点击音 "+hiddenClicks+" 次"
         +(playNote.isEmpty()?"":"\n"+playNote);
   }
@@ -362,9 +375,13 @@ public final class OemBridge {
     cancelVoice();cancelStart();
     if(link!=null)link.close();
     link=null;
-    if(standard){status="使用飞牛原播放器";return;}
+    if(standard){++revision;clearCover();status="使用飞牛原播放器";return;}
     if(controls==null){status="等待飞牛播放服务";return;}
     createLink(owner);link.setQueue(queue);syncAutoPlay();link.update(vehicleInfo());link.start();
+    if(cover==null && art!=null && !art.isRecycled()){
+      Bitmap image=art;long token=++revision;
+      io.execute(()->writeCover(image,token));
+    }
   }
   void switchSource(){
     if(controls==null){feedback("播放服务尚未就绪，请先打开飞牛曲库");return;}
@@ -476,6 +493,15 @@ public final class OemBridge {
     });
   }
   final PlaybackHealth health=new PlaybackHealth(this);
+  void samplePlaybackState(){
+    MediaControllerCompat target=controller;
+    if(target==null || callback==null)return;
+    try{
+      PlaybackStateCompat latest=target.getPlaybackState();
+      if(target==controller && callback!=null && latest!=null && (state==null ||
+          latest.getLastPositionUpdateTime()>=state.getLastPositionUpdateTime()))callback.onPlaybackStateChanged(latest);
+    }catch(RuntimeException unavailable){EventLog.log("播放","暂时无法核对播放状态");}
+  }
   boolean refreshSession(){
     MediaControllerCompat target=controller;
     if(target==null || callback==null)return false;
@@ -636,6 +662,7 @@ public final class OemBridge {
     controller = null; controls = null; link = null; state = null; pending = null;
     queue = Collections.emptyList(); status = "播放服务已停止";
     metadata(null);
+    overlay.hide();
   }
   void bind(Object service, MediaSessionCompat session) {
     if (controller != null) detach();
@@ -693,7 +720,8 @@ public final class OemBridge {
     Intent launch=ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
     PendingIntent open=PendingIntent.getActivity(ctx,0,launch,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
     link=new CarMediaLink(ctx,controls,open,text->status=text);
-    link.sourceLost=()->{if(owner==service){pauseRequested();if(nativeQueue!=null)nativeQueue.cancel();}};
+    link.sourceLost=()->{if(owner==service){pauseRequested();overlay.run();if(nativeQueue!=null)nativeQueue.cancel();}};
+    link.sourceGranted=()->{if(owner==service)overlay.run();};
     link.search=this::search;
     link.commands=new CarCommands(this,link)::run;
   }
@@ -750,7 +778,8 @@ public final class OemBridge {
     return new CarMediaLink.Info(id,title,artist,album,length,position(),playing(),cover,vehicleLyrics())
         .session(activeId(),state==null?0:state.getActions(),
             modeIndex()==2?2:modeIndex()==1?1:0,nativeQueue!=null?nativeQueue.mode>=0:can(ACTION_SET_REPEAT_MODE)||can(ACTION_SET_SHUFFLE_MODE),
-            heartSupported && can(ACTION_SET_RATING),liked,vehicleTranslation).liveLyrics(raw.isEmpty());
+            heartSupported && can(ACTION_SET_RATING),liked,vehicleTranslation).liveLyrics(raw.isEmpty())
+        .timing(lines,state==null?1f:state.getPlaybackSpeed());
   }
   void publish() {
     overlay.run();
@@ -874,30 +903,34 @@ public final class OemBridge {
   }
   void clearCover() {
     if (cover != null) {
-      try { ctx.revokeUriPermission(cover, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (RuntimeException ignored) {}
+      CoverProvider.retire(ctx,cover);
       cover = null;
     }
   }
   void writeCover(Bitmap bitmap, long token) {
     // Skip superseded JPEG work before it blocks lyric reads on the same worker.
-    if(token!=revision || bitmap.isRecycled())return;
+    if(standard || token!=revision || bitmap.isRecycled())return;
     try {
       File dir = new File(ctx.getCacheDir(), "oem-artwork");
       if (!dir.isDirectory() && !dir.mkdirs()) return;
-      File file = new File(dir, "art-" + (token % 5) + ".jpg");
+      // Never assign a cached URI to a different track, even across process restarts.
+      File file = new File(dir, "art-" + UUID.randomUUID() + ".jpg");
       try (FileOutputStream stream = new FileOutputStream(file)) {
         if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 90, stream)) return;
       }
+      if(standard || token!=revision){file.delete();return;}
       Uri uri = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".oem.artwork", file);
+      int grants=CoverProvider.share(ctx,uri);
       main.post(() -> {
-        if (revision != token || owner == null) return;
+        if (standard || revision != token || owner == null) {CoverProvider.retire(ctx,uri);io.execute(file::delete);return;}
         clearCover();
-        try {
-          android.content.pm.ApplicationInfo target = ctx.getPackageManager().getApplicationInfo(CarMediaLink.CENTER, 0);
-          if ((target.flags & (android.content.pm.ApplicationInfo.FLAG_SYSTEM | android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) == 0) return;
-          ctx.grantUriPermission(CarMediaLink.CENTER, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-          cover = uri; publish();
-        } catch (Exception e) { EventLog.log("ART", "本机显示封面"); }
+        CoverProvider.activate(uri,grants);
+        cover=uri;publish();
+        io.execute(()->{
+          if(token!=revision)return;
+          File[] stale=dir.listFiles((folder,name)->name.matches("art-([0-4]|[a-f0-9-]{36})[.]jpg"));
+          if(stale!=null)for(File old:stale)if(!old.equals(file))old.delete();
+        });
       });
     } catch (Exception | LinkageError e) { EventLog.log("ART", "未能分享封面"); }
   }

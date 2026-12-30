@@ -166,8 +166,13 @@ def build_shell(work, apktool, official):
     # Draw Android controls while the Flutter surface is warming up on cold start.
     delegate = decoded / 'smali_classes2/io/flutter/embedding/android/FlutterActivityAndFragmentDelegate.smali'
     patch(delegate, '    invoke-direct {p0, p1}, Lio/flutter/embedding/android/FlutterActivityAndFragmentDelegate;->delayFirstAndroidViewDraw(Lio/flutter/embedding/android/FlutterView;)V', '    nop    # draw the native pane immediately')
-    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113025')
-    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.7')
+    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113026')
+    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.8')
+    # Reflow stock pages at a readable size without scaling Android's window or input events.
+    flutter = delegate.with_name('FlutterView.smali')
+    ratio = '    iput v1, v0, Lio/flutter/embedding/engine/renderer/FlutterRenderer$ViewportMetrics;->devicePixelRatio:F'
+    patch(flutter, ratio, '    invoke-static {p0, v1}, Lcom/cvencent/fnmusic/zeekr/oem/CarViewport;->density(Landroid/view/View;F)F\n'
+          '    move-result v1\n' + ratio)
     # Only Flutter's CLICK branch. Keep Android feedback for the actual touch and
     # the original Flutter sound whenever the user operates the stock UI directly.
     platform = decoded / 'smali_classes2/io/flutter/plugin/platform/PlatformPlugin.smali'
@@ -277,7 +282,7 @@ def build_shell(work, apktool, official):
         manifest.write_text(text, encoding="utf-8")
 
     provider = (
-        '<provider android:name="androidx.core.content.FileProvider" '
+        '<provider android:name="com.cvencent.fnmusic.zeekr.oem.CoverProvider" '
         'android:authorities="com.trim.music.oem.artwork" '
         'android:exported="false" android:grantUriPermissions="true">'
         '<meta-data android:name="android.support.FILE_PROVIDER_PATHS" '

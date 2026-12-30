@@ -25,6 +25,8 @@ final class Deck extends FrameLayout {
   final Activity host;
   final OemBridge b;
   final float scale;
+  float uiScale;
+  int flutterPx(float n){return Math.round(n*CarViewport.density(flutter,scale));}
   final ImageView sky, backdrop;
   final AlbumSleeve cover;
   final View shade;
@@ -155,7 +157,8 @@ final class Deck extends FrameLayout {
     bridge.screen = deck;
     deck.cockpit = new Cockpit(deck);
     root.addView(deck.cockpit, deck.fill());
-    deck.widePreferred=deck.dockPrefs().getBoolean("officialLandscape",true);
+    // Older builds only persisted an explicit switch, never their default.
+    deck.widePreferred=deck.dockPrefs().getBoolean("officialLandscape",DriveLayout.DEFAULT_OFFICIAL);
     deck.original=new OriginalControls(deck);
     root.addView(deck.original,new LayoutParams(deck.dp(80),-1,Gravity.LEFT|Gravity.TOP));
     deck.cockpit.start();
@@ -168,6 +171,7 @@ final class Deck extends FrameLayout {
   Deck(Activity a, OemBridge bridge, FrameLayout parent) {
     super(a); host = a; b = bridge; root = parent; flutter = root.getChildAt(0);
     scale = getResources().getDisplayMetrics().density;readDisplay();
+    uiScale=DriveLayout.scale(scale,parent.getWidth(),parent.getHeight());
     setBackgroundColor(NIGHT); setClickable(true);
     sky = new ImageView(a); sky.setScaleType(ImageView.ScaleType.CENTER_CROP); addView(sky, fill());
     backdrop=new ImageView(a);backdrop.setScaleType(ImageView.ScaleType.CENTER_CROP);addView(backdrop,fill());
@@ -347,8 +351,11 @@ final class Deck extends FrameLayout {
     int excluded = Math.max(0, decor.getHeight()-location[1]-h);
     int navigation = Math.max(reportedBottom, navigationBottom(root.getRootWindowInsets()));
     insetBottom = safeBottom(h+excluded, dockPercent, navigation, excluded);
-    boolean small = w < dp(650) || h < dp(272) || h > w;
-    int left = small ? w : Math.min(Math.round(w*.48f), Math.max(dp(340),Math.min(dp(540),Math.round(h*.66f))));
+    int usableWidth=w-insetRight, usableHeight=h-insetTop-insetBottom;
+    float nextScale=DriveLayout.scale(scale,usableWidth,usableHeight);
+    if(nextScale!=uiScale){uiScale=nextScale;rowFont=rowLyric=-1;}
+    boolean small = usableWidth < dp(650) || usableHeight < dp(272) || h > w;
+    int left = small ? Math.max(1,usableWidth) : DriveLayout.libraryWidth(usableWidth,h,uiScale);
     if (small) {
       full = false;
       flutter.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);
@@ -360,11 +367,15 @@ final class Deck extends FrameLayout {
         ?Math.min(dp(88),Math.max(dp(56),w/10)):0;
     if(original!=null)original.fit(rail,h-insetTop-insetBottom);
     int top=nativeMode?insetTop+dp(76):0;
-    int bottom=nativeMode || wide?insetBottom:0;
+    // In a narrow split the Flutter page is the only visible player.
+    int bottom=nativeMode || wide || small?insetBottom:0;
     if(wide)left=Math.max(1,w-insetRight-rail);
     if(nativeMode){
       left=w-insetRight;
       nativeHeader.setPadding(dp(20),insetTop,dp(20)+insetRight,0);
+      returnCar.setLayoutParams(fixed(182,56));size(returnCar,21);
+      TextView nativeTitle=(TextView)nativeHeader.getChildAt(1);
+      nativeTitle.setPadding(dp(22),0,0,0);size(nativeTitle,19);
       nativeHeader.getLayoutParams().height=top;nativeHeader.requestLayout();
     }
     nativeHeader.setVisibility(nativeMode?VISIBLE:GONE);
@@ -392,7 +403,7 @@ final class Deck extends FrameLayout {
     int unit = Math.min(dp(full?124:94), (paneWidth-2*margin)/6);
     int hit=dp(compact?50:68);
     for(TextView tab:tabs){tab.getLayoutParams().width=unit;tab.getLayoutParams().height=hit;}
-    header.getChildAt(4).getLayoutParams().width=unit*2;
+    header.getChildAt(4).setLayoutParams(new LinearLayout.LayoutParams(unit*2,hit));
     expand.getLayoutParams().width=unit;expand.getLayoutParams().height=hit;
     header.getLayoutParams().height=hit;
     int pad=dp(compact?10:26);
@@ -401,7 +412,14 @@ final class Deck extends FrameLayout {
     play.getLayoutParams().width = play.getLayoutParams().height = dp(compact?52:72);
     for (int i=0;i<header.getChildCount();i++) if (header.getChildAt(i) instanceof TextView)
       size((TextView)header.getChildAt(i), unit<dp(58)?13:full && i<3?20:17);
-    size(hero,compact?27:Math.min(56,paneWidth/scale*.061f)); size(hint,compact?14:18);
+    size(hero,compact?27:Math.min(56,paneWidth/uiScale*.061f)); size(hint,compact?14:18);
+    source.setLayoutParams(wide(32));size(source,14);hint.setLayoutParams(wide(52));
+    size(mode,17);size((TextView)controls.getChildAt(4),17);
+    footer.getChildAt(0).setLayoutParams(wide(48));
+    for(TextView stamp:new TextView[]{start,end}){stamp.setLayoutParams(fixed(compact?68:84,48));size(stamp,compact?13:15);}
+    credits.setLayoutParams(wide(compact?30:40));artist.setLayoutParams(wide(compact?30:38));
+    size(liveNote,14);current.setLineSpacing(dp(3),1f);
+    for(TextView line:history)line.setPadding(0,dp(5),0,dp(5));
     source.setVisibility(compact ? GONE : VISIBLE);
     expand.setText(full ? (cockpit!=null && cockpit.active ? "返回" : "分屏") : cockpit!=null && cockpit.manual ? "车机" : "全屏");
     stack.requestLayout();
@@ -707,9 +725,9 @@ final class Deck extends FrameLayout {
   }
   protected void onWindowVisibilityChanged(int v){ super.onWindowVisibilityChanged(v);syncMotion(); if (tick!=null) {removeCallbacks(tick); if(v==VISIBLE) post(tick);} }
   protected void onDetachedFromWindow(){removeCallbacks(requestRows);removeCallbacks(tick);super.onDetachedFromWindow();}
-  int dp(float n){return Math.round(n*scale);}
-  void size(TextView v,float n){v.setTextSize(TypedValue.COMPLEX_UNIT_DIP,n*fontPercent/100f);}
-  void lyricSize(TextView v,float n){v.setTextSize(TypedValue.COMPLEX_UNIT_DIP,n*lyricPercent/100f);}
+  int dp(float n){return Math.round(n*uiScale);}
+  void size(TextView v,float n){v.setTextSize(TypedValue.COMPLEX_UNIT_PX,n*uiScale*fontPercent/100f);}
+  void lyricSize(TextView v,float n){v.setTextSize(TypedValue.COMPLEX_UNIT_PX,n*uiScale*lyricPercent/100f);}
   private long displayedSecond=-1;
   String fmt(long t){long sec=t/1000%60;return t/60000+(sec<10?":0":":")+sec;}
   LayoutParams fill(){return new LayoutParams(-1,-1);}

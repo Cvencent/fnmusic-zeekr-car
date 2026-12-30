@@ -47,6 +47,7 @@ public final class OriginalControls extends LinearLayout {
     int edge=Math.min(Math.min(d.dp(68),width-d.dp(8)),space/n);
     for(int i=0;i<getChildCount();i++){
       View v=getChildAt(i);if(v instanceof Deck.Transport)v.getLayoutParams().width=edge;
+      if(v instanceof TextView)d.size((TextView)v,19);
       if(v instanceof TextView || v instanceof Deck.Transport)v.getLayoutParams().height=edge;
     }
     requestLayout();refresh();
@@ -84,7 +85,7 @@ public final class OriginalControls extends LinearLayout {
   }
   private boolean song(Entry row){
     return row.tap() && !row.edit && row.label.contains("\n") && !row.title().isEmpty() && !row.sub().isEmpty()
-        && !row.sub().matches(".*[0-9]+\\s*首.*") && row.rect.height()>=d.dp(40) && row.rect.height()<=d.dp(112)
+        && !row.sub().matches(".*[0-9]+\\s*首.*") && row.rect.height()>=d.flutterPx(40) && row.rect.height()<=d.flutterPx(112)
         && row.rect.width()>row.rect.height()*2 && !row.title().matches("歌曲|歌手|专辑|歌单|单曲|综合");
   }
   // Observe an actual click without consuming it or injecting another gesture.
@@ -128,7 +129,7 @@ public final class OriginalControls extends LinearLayout {
           && node.title().matches("-|[0-9]{1,3}") && node.rect.width()>p.width*.7f;
       if(node==roam || node==shuffle || node.label.matches("播放|播放全部|随机播放|下一首|上一首") ||
           ((albumRow || mode==Cockpit.HOME || mode==Cockpit.SEARCH || mode==Cockpit.TRACKS || mode==Cockpit.DETAIL)
-          && song(node) && node.rect.bottom<p.height-d.dp(48) && x<node.rect.right-d.dp(46))){
+          && song(node) && node.rect.bottom<p.height-d.flutterPx(48) && x<node.rect.right-d.flutterPx(46))){
         d.b.originalPlayTapped();d.b.originalSourceRequest();return;
       }
     }

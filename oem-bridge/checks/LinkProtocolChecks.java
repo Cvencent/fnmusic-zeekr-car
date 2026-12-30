@@ -13,7 +13,10 @@ import java.util.function.BooleanSupplier;
 public final class LinkProtocolChecks {
   private static void check(boolean ok,String name){if(!ok)throw new AssertionError(name);}
   private static void await(BooleanSupplier ok,String name){
-    long until=SystemClock.elapsedRealtime()+3500;
+    await(ok,name,3500);
+  }
+  private static void await(BooleanSupplier ok,String name,int timeout){
+    long until=SystemClock.elapsedRealtime()+timeout;
     while(!ok.getAsBoolean()){
       check(SystemClock.elapsedRealtime()<until,name);
       SystemClock.sleep(20);
@@ -31,7 +34,8 @@ public final class LinkProtocolChecks {
     boolean back=key.equals("source-return"),twice=key.equals("source-twice");
     m.keepOther=!silent && !slow && !back;m.delayOwner=slow;m.deny=key.equals("source-denied");
     if(restore)m.owner="com.trim.music";
-    boolean delayed=key.equals("source-delayed"),manual=key.equals("source-manual") || delayed,late=key.equals("source-late");
+    boolean slowManual=key.equals("source-slow-manual");
+    boolean delayed=key.equals("source-delayed"),manual=key.equals("source-manual") || delayed || slowManual,late=key.equals("source-late");
     boolean replay=key.equals("source-replay"),blocked=key.equals("source-blocked"),lost=key.equals("source-lost");
     boolean failure=blocked || lost || key.equals("source-card") || key.equals("source-type");
     boolean expired=key.equals("source-expired"),stall=key.equals("source-stall");
@@ -116,6 +120,10 @@ public final class LinkProtocolChecks {
           if(manual || late){
             // Switch from the test thread, never as a side effect of reading 44.
             await(()->manual?client.ownership().contains("其他音源") && m.ownerReads>=(delayed?2:1):m.requests==2 && m.published>=2,"queued selection");
+            if(slowManual){
+              SystemClock.sleep(9000);
+              check(m.ownerReads==4 && m.requests==1,"unexpected early renewal");
+            }
             report.append("switch after reads="+m.ownerReads+" observed="+m.observedOwner+"\n");
             check(m.selectedCards==0 && m.owner.equals("another.app") && !client.ownership().contains("当前音源为飞牛"),"early ownership");
             m.owner="com.trim.music";
@@ -125,7 +133,7 @@ public final class LinkProtocolChecks {
             check(m.requests==1 && m.selectedCards==0 && losses.get()==0,"renewal before playback");
             client.update(song(""));
           }
-          await(()->m.selectedCards>0 && client.ownership().contains("当前音源为飞牛"),"selection or post-selection card missing");
+          await(()->m.selectedCards>0 && client.ownership().contains("当前音源为飞牛"),"selection or post-selection card missing",slowManual?7000:3500);
           check(m.requests==(restore?0:play || slow?2:1) && losses.get()==0,"unexpected requests or pause");
         }
         int n=m.requests,cards=m.published;
@@ -190,14 +198,24 @@ public final class LinkProtocolChecks {
   }
   public static void run(Instrumentation test,Context ctx,MediaControllerCompat.TransportControls controls,
       PendingIntent open)throws Exception{
+    String lrc="[00:00.800]one\n[00:03.000]two";
+    CarMediaLink.Info timed=song(lrc).liveLyrics(false).timing(com.cvencent.fnmusic.zeekr.car.fnos.LrcParser.parse(lrc),2f);
+    check(timed.nextTick(0)==250 && timed.nextTick(500)==1000 && timed.nextTick(2699)==40 && timed.nextTick(2700)==1000,"lyric lead and rate");
+    check(timed.liveLyrics(true).nextTick(0)==1000,"live lyrics have no future timestamps");
     ApplicationInfo app=new ApplicationInfo();app.enabled=true;app.uid=11223;app.packageName="com.android.systemui";
     check(!CarMediaLink.displayApp(app.uid,app,null),"non-system display");
     app.flags=ApplicationInfo.FLAG_SYSTEM;
     check(CarMediaLink.displayApp(app.uid,app,null) && !CarMediaLink.displayApp(app.uid+1,app,null),"system display UID");
     app.packageName="test.home";
     check(!CarMediaLink.displayApp(app.uid,app,null) && CarMediaLink.displayApp(app.uid,app,"test.home"),"default home only");
+    ApplicationInfo ui=new ApplicationInfo(app);ui.packageName="com.android.systemui";
+    ApplicationInfo[] pair={ui,app};
+    check(CarMediaLink.displayGroup(app.uid,pair,"test.home"),"system UI and default home share UID");
+    check(!CarMediaLink.displayGroup(app.uid,pair,"other.home"),"unknown shared package");
+    ui.enabled=false;
+    check(!CarMediaLink.displayGroup(app.uid,pair,"test.home"),"disabled shared package");
     for(int field=0;field<=55;field++){
-      boolean allowed=java.util.Arrays.asList(2,3,4,7,9,11,12,25,27,42).contains(field);
+      boolean allowed=java.util.Arrays.asList(2,3,4,5,6,7,9,11,12,14,16,25,26,27,35,38,42,44,54).contains(field);
       check(CarMediaLink.displayField(field)==allowed,"display field "+field);
     }
     MockCenter center=new MockCenter();center.delayOwner=true;center.echoSelection=true;
