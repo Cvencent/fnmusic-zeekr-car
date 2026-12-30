@@ -265,6 +265,10 @@ public final class OemBridge {
   private String playNote="";
   private long noteUntil;
   boolean standardMode(){return standard;}
+  void inspectSource(java.util.function.Consumer<String> show){
+    CarMediaLink active=link;
+    if(active!=null && !standard)active.inspectOwner(result->{if(active==link && !standard)show.accept(result);});
+  }
   String playbackReport(){
     String source=standard?"标准安卓播放 · 已断开车机联动":link==null?"等待车机连接":link.ownership();
     String transport=controls==null?"未连接播放器":state==null?"等待播放器状态":playing()?"正在播放":
@@ -499,12 +503,35 @@ public final class OemBridge {
     health.skip(forward,(ok,msg)->{if(!ok && !"播放请求已取消".equals(msg))feedback(msg);});
   }
   void cancelStart(){
+    pendingSelection=0;
     ++playSerial;
     if(load!=Load.BUFFER)cancelLoading();
     if(link!=null)link.cancelStart();
     if(nativeQueue!=null)nativeQueue.cancelSelection();
   }
-  private int pauseGeneration;
+  private int pauseGeneration,explicitPauseSerial=-1;
+  private boolean pauseConfirmed;
+  // A late buffer after an acknowledged Pause is not an in-flight Play. Only
+  // an explicit resume can wait for it, and only on this paused transport.
+  boolean deferResume(Runnable resume,java.util.function.Consumer<String> rejected){
+    if(!pauseConfirmed || explicitPauseSerial!=playSerial || !buffering(playbackCode()) || id.isEmpty())return false;
+    int serial=playSerial;
+    String track=id;
+    MediaControllerCompat.TransportControls target=controls;
+    long until=SystemClock.elapsedRealtime()+1500;
+    main.postDelayed(new Runnable(){
+      public void run(){
+        if(serial!=playSerial || target!=controls || !track.equals(id)){
+          rejected.accept("播放请求已取消");return;
+        }
+        if(SystemClock.elapsedRealtime()>=until){rejected.accept("飞牛仍在等待播放状态确认");return;}
+        if(buffering(playbackCode())){main.postDelayed(this,80);return;}
+        if(playbackCode()!=STATE_PAUSED && !playing()){rejected.accept("当前播放状态已变化");return;}
+        resume.run();
+      }
+    },80);
+    return true;
+  }
   boolean pauseAvailable(){
     return playing() || (state!=null && state.getState()==STATE_BUFFERING && can(ACTION_PAUSE));
   }
@@ -512,6 +539,7 @@ public final class OemBridge {
     pauseRequested();
     if(controls==null)return;
     int generation=++pauseGeneration,serial=playSerial;
+    explicitPauseSerial=serial;pauseConfirmed=false;
     String track=id;
     MediaControllerCompat.TransportControls target=controls;
     long until=SystemClock.elapsedRealtime()+2400;
@@ -578,7 +606,7 @@ public final class OemBridge {
   void recover(boolean selected){
     if(standard)return;
     if(link!=null){link.recover(selected);return;}
-    pendingSelection=selected?SystemClock.elapsedRealtime()+10000:0;
+    if(selected)pendingSelection=SystemClock.elapsedRealtime()+10000;
     if(recoveryConnection!=null)return;
     ServiceConnection lease=new ServiceConnection(){
       public void onServiceConnected(ComponentName c,IBinder binder){}
@@ -629,6 +657,10 @@ public final class OemBridge {
         }
         if(s!=null && s.getState()==STATE_ERROR && (old==null || old.getState()!=STATE_ERROR))
           EventLog.log("播放","官方播放器错误码 "+s.getErrorCode());
+        if(explicitPauseSerial==playSerial && !buffering(playbackCode())){
+          pauseConfirmed=playbackCode()==STATE_PAUSED;
+          if(!pauseConfirmed)explicitPauseSerial=-1;
+        }
         if(!pauseAvailable())++pauseGeneration;
         network.state(s);
         // Normal progress is already extrapolated by the deck and the vehicle timer.
@@ -695,7 +727,14 @@ public final class OemBridge {
   long position() {
     if (state == null) return 0;
     long t = state.getPosition(), stamp = state.getLastPositionUpdateTime();
-    if (playing() && stamp > 0) t += (long) ((SystemClock.elapsedRealtime() - stamp) * state.getPlaybackSpeed());
+    if (playing() && stamp > 0 && t>=0) {
+      long age=Math.max(0,SystemClock.elapsedRealtime()-stamp);
+      // At startup the host can report PLAYING before it has decoded any audio.
+      // Extrapolate at most one host tick until the first samples have advanced.
+      // Always accept the new raw position, including seeks, replay and track changes.
+      if(t<2000 && state.getBufferedPosition()<=t)age=Math.min(age,250);
+      t+=(long)(age*state.getPlaybackSpeed());
+    }
     return Math.max(0, length > 0 ? Math.min(t, length) : t);
   }
   void refresh() { if (screen != null) screen.render(); }
@@ -754,6 +793,7 @@ public final class OemBridge {
     boolean changed=!id.equals(next) || !title.equals(oldTitle) || m==null;
     if(changed){
       if(network!=null)network.cancel();
+      explicitPauseSerial=-1;
       ++pauseGeneration;++lyricGeneration;lastLyricsRead=-1;receivedLines.clear();
       liveTimeline=vehicleTranslation="";setLyrics("");resetLive();
     }
@@ -963,7 +1003,11 @@ public final class OemBridge {
     choices=null;
     if(ticket==0 && !browse){
       if (cmd.matches("暂停(播放)?")) { pausePlayback();return; }
-      if (cmd.matches("继续(播放)?|播放")) { if(!startPending())beforePlay(this::playCurrentOrRecent);return; }
+      if (cmd.matches("继续(播放)?|播放")) {
+        if(!startPending())beforePlay(this::playCurrentOrRecent);
+        else deferResume(()->{if(!playing())beforePlay(this::playCurrentOrRecent);},ignored->{});
+        return;
+      }
       if (cmd.matches("下一首(歌)?")) { skip(true);return; }
       if (cmd.matches("上一首(歌)?")) { skip(false);return; }
     }

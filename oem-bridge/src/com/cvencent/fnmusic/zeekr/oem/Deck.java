@@ -661,9 +661,13 @@ final class Deck extends FrameLayout {
   void diagnostics() {
     DriveMenu options=new DriveMenu(this,"车机连接状态");
     options.item(b.standardMode()?"切换到车机联动":"切换到标准安卓播放","切换   ›",false,b::toggleCarMode);
-    options.note(b.playbackReport());
+    String version=NativeSettings.versions(host).split("\n")[0]+"    "+(b.standardMode()?"标准安卓播放":"车机联动");
+    TextView report=options.note(version+"\n"+b.playbackReport());
     options.item("底栏高度","调整   ›",false,this::adjustDock);
     options.note(EventLog.recent());options.show();
+    b.inspectSource(owner->{
+      if(menu==options && options.isShowing())report.setText(version+"    本次查询 "+owner+"\n"+b.playbackReport());
+    });
   }
   final class Rows extends BaseAdapter {
     final boolean timed;

@@ -147,7 +147,7 @@ def compile_bridge(work, sdk, bt, props, media_aar, core_aar, checks):
 def assemble(unsigned, bridge_dex, bt, props, out):
     insert_dex(unsigned, bridge_dex)
     aligned = unsigned.parent / "aligned.apk"
-    run([bt / "zipalign.exe", "-f", "-p", "4", unsigned, aligned])
+    run([bt / "zipalign.exe", "-f", "-P", "16", "4", unsigned, aligned])
     sign(bt, props, aligned, out)
 
 
@@ -166,8 +166,8 @@ def build_shell(work, apktool, official):
     # Draw Android controls while the Flutter surface is warming up on cold start.
     delegate = decoded / 'smali_classes2/io/flutter/embedding/android/FlutterActivityAndFragmentDelegate.smali'
     patch(delegate, '    invoke-direct {p0, p1}, Lio/flutter/embedding/android/FlutterActivityAndFragmentDelegate;->delayFirstAndroidViewDraw(Lio/flutter/embedding/android/FlutterView;)V', '    nop    # draw the native pane immediately')
-    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113024')
-    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.6')
+    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113025')
+    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.7')
     # Only Flutter's CLICK branch. Keep Android feedback for the actual touch and
     # the original Flutter sound whenever the user operates the stock UI directly.
     platform = decoded / 'smali_classes2/io/flutter/plugin/platform/PlatformPlugin.smali'

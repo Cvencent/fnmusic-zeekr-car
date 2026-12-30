@@ -58,7 +58,13 @@ final class CarCommands {
     if(op==0x2000004 || op==0x2000008){b.health.skip(op==0x2000004,done);return;}
     // A second Play joins the in-flight request. Do not supersede its source
     // grant or clear its spinner. Still wait for actual playback to confirm it.
-    if(op==0x2000001 && b.startPending()){execute(op,q,id,done);return;}
+    if(op==0x2000001 && b.startPending()){
+      if(b.deferResume(()->{
+        if(b.playing())execute(op,q,id,done);
+        else run(op,q,done);
+      },error->done.accept(false,error)))return;
+      execute(op,q,id,done);return;
+    }
     if(op==0x2000001 || op==0x4001000){
       if(op==0x4001000 && (!b.can(ACTION_SEEK_TO) || b.length<=0)){
         done.accept(false,"当前歌曲不支持重播");return;

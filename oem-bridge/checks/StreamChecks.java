@@ -32,20 +32,24 @@ final class StreamChecks {
     finally{if(test.ui.isolated)test.status("end");}
   }
 
-  private JSONObject status(String label)throws Exception{
+  static JSONObject fixtureStatus()throws Exception{
+    if(!Build.HARDWARE.matches("ranchu|goldfish"))throw new AssertionError("emulator only");
     HttpURLConnection conn=(HttpURLConnection)new URL("http://127.0.0.1:18763/_fixture/status").openConnection(Proxy.NO_PROXY);
     conn.setInstanceFollowRedirects(false);conn.setUseCaches(false);
     conn.setConnectTimeout(2000);conn.setReadTimeout(2000);
     try(BufferedReader r=new BufferedReader(new InputStreamReader(conn.getInputStream(),"UTF-8"))){
-      JSONObject report=new JSONObject(r.readLine());
-      String marker=report.getString("tag");
-      if(!marker.matches("[0-9a-f]{6}") || report.getInt("seconds")!=55
-          || !"fn22seg04.ts".equals(report.getString("target")) || (tag!=null && !marker.equals(tag)))
-        throw new AssertionError("wrong fixture or restarted server");
-      tag=marker;
-      t.result.append(label).append(' ').append(report).append('\n');
-      return report;
+      return new JSONObject(r.readLine());
     }finally{conn.disconnect();}
+  }
+  private JSONObject status(String label)throws Exception{
+    JSONObject report=fixtureStatus();
+    String marker=report.getString("tag");
+    if(!marker.matches("[0-9a-f]{6}") || report.getInt("seconds")!=55
+        || !"fn22seg04.ts".equals(report.getString("target")) || (tag!=null && !marker.equals(tag)))
+      throw new AssertionError("wrong fixture or restarted server");
+    tag=marker;
+    t.result.append(label).append(' ').append(report).append('\n');
+    return report;
   }
 
   private void sample(String label){

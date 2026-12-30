@@ -22,6 +22,172 @@ public final class LinkProtocolChecks {
   private static CarMediaLink.Info song(String timeline){
     return new CarMediaLink.Info("test-id","test-title","","",90000,0,true,null,timeline).liveLyrics(true);
   }
+  public static void ownership(Instrumentation test,Context ctx,MediaControllerCompat.TransportControls controls,
+      PendingIntent open,String key,StringBuilder report)throws Exception{
+    MockCenter m=new MockCenter();m.acceptForeignCard=true;
+    AtomicInteger losses=new AtomicInteger(),starts=new AtomicInteger(),resumes=new AtomicInteger();
+    boolean slow=key.equals("source-slow"),silent=key.equals("source-silent"),restore=key.equals("source-restore");
+    boolean play=key.equals("source-late") || key.equals("source-stuck");
+    boolean back=key.equals("source-return"),twice=key.equals("source-twice");
+    m.keepOther=!silent && !slow && !back;m.delayOwner=slow;m.deny=key.equals("source-denied");
+    if(restore)m.owner="com.trim.music";
+    boolean delayed=key.equals("source-delayed"),manual=key.equals("source-manual") || delayed,late=key.equals("source-late");
+    boolean replay=key.equals("source-replay"),blocked=key.equals("source-blocked"),lost=key.equals("source-lost");
+    boolean failure=blocked || lost || key.equals("source-card") || key.equals("source-type");
+    boolean expired=key.equals("source-expired"),stall=key.equals("source-stall");
+    if(stall){
+      m.keepOther=false;
+      m.onFirstOwnerRead=()->m.slowInfo=new java.util.concurrent.CountDownLatch(1);
+    }
+    AtomicInteger refused=new AtomicInteger();
+    try(CarMediaLink client=new CarMediaLink(ctx,controls,open,ignored->{})){
+      client.sourceLost=losses::incrementAndGet;
+      if(restore)client.update(new CarMediaLink.Info("a","idle","","",90000,0,false,null,""));
+      if(key.equals("source-race") || twice || m.deny)m.onFirstOwnerRead=()->{
+        try{m.grantAgain();if(twice)m.grantAgain();}catch(RemoteException ex){throw new AssertionError(ex);}
+      };
+      m.attach(client);await(()->m.registered,"register");
+      try{
+        if(!restore){
+          test.runOnMainSync(()->client.beforePlay(ok->{
+            if(!ok){refused.incrementAndGet();return;}
+            if(play){client.playingSoon();client.update(song(""));}
+            starts.incrementAndGet();
+            if(replay){
+              client.cancelStart();m.deny=true;
+              client.beforePlay(accepted->{if(accepted)starts.incrementAndGet();else refused.incrementAndGet();});
+            }
+          }));
+          await(()->starts.get()>=1 && m.published>0,"accepted card before owner");
+        }
+        if(stall){
+          check(m.cardEntered.await(4,java.util.concurrent.TimeUnit.SECONDS),"prior grant card never entered");
+          try{
+            test.runOnMainSync(()->client.beforePlay(ok->{if(ok)starts.incrementAndGet();}));
+            check(starts.get()==2 && m.requests==1 && m.slowInfo.getCount()==1,"prior confirmed card blocked play");
+          }finally{m.slowInfo.countDown();}
+          await(()->m.published==2,"stalled card not delivered");
+        }else if(replay){
+          await(()->refused.get()==1 || starts.get()>1,"second request unresolved");
+          check(m.requests==2 && refused.get()==1 && starts.get()==1,"reused a cancelled claim");
+        }else if(failure){
+          if(blocked)m.refuseAlways=7;
+          else m.refuseOnce=key.equals("source-type")?9:7;
+          m.grantAgain();
+          await(()->m.refusals==1,"no post-grant failure");
+          if(lost){
+            m.other();await(()->losses.get()==1,"takeover after failure");
+          }else{
+            if(blocked)await(()->m.refusals==2,"missing bounded retry");
+            else await(()->m.selectedCards==1 && client.cardReport().contains("确认后 1"),"failed grant never refreshed");
+            m.grantAgain();
+          }
+        }else if(expired){
+          SystemClock.sleep(20200);
+          check(m.requests==1 && losses.get()==0,"unexpected renewal while paused");
+          client.update(song(""));
+          await(()->losses.get()==1,"expired start not revoked");
+          check(m.requests==1 && m.selectedCards==0,"expired request reclaimed");
+        }else if(back){
+          await(()->m.selectedCards>0 && client.ownership().contains("当前音源为飞牛") && client.cardReport().contains("确认后 1"),"original selection");
+          int selected=m.selectedCards;
+          m.onFirstOwnerRead=()->{
+            try{m.other();m.grantAgain();}catch(RemoteException ex){throw new AssertionError(ex);}
+          };
+          client.ifOwner(resumes::incrementAndGet);
+          await(()->m.selectedCards==selected+1 && m.requests==1,"callback switch back missing");
+        }else if(silent){
+          await(()->m.selectedCards>0 && client.ownership().contains("当前音源为飞牛") && client.cardReport().contains("确认后 1"),"initial owner");
+          m.owner="another.app";
+          java.util.concurrent.atomic.AtomicReference<String> sample=new java.util.concurrent.atomic.AtomicReference<>();
+          client.inspectOwner(sample::set);
+          await(()->"其他应用".equals(sample.get()),"diagnosis did not sample current source");
+          check(losses.get()==0 && m.requests==1 && m.selectedCards==2,"diagnosis changed playback");
+          client.ifOwner(resumes::incrementAndGet);
+          await(()->losses.get()==1 && client.ownership().contains("其他音源"),"silent loss not reconciled");
+          check(resumes.get()==0 && m.requests==1,"foreign resume");
+        }else if(key.equals("source-stuck")){
+          await(()->losses.get()==1,"persistent mismatch not revoked");
+          check(m.requests==2 && m.selectedCards==0 && m.published>0 && client.ownership().contains("其他音源"),"false confirmation");
+        }else if(key.equals("source-cancel")){
+          test.runOnMainSync(client::cancelStart);SystemClock.sleep(2200);
+          check(m.requests==1 && losses.get()==0 && m.selectedCards==0,"cancelled claim replayed");
+        }else{
+          if(manual || late){
+            // Switch from the test thread, never as a side effect of reading 44.
+            await(()->manual?client.ownership().contains("其他音源") && m.ownerReads>=(delayed?2:1):m.requests==2 && m.published>=2,"queued selection");
+            report.append("switch after reads="+m.ownerReads+" observed="+m.observedOwner+"\n");
+            check(m.selectedCards==0 && m.owner.equals("another.app") && !client.ownership().contains("当前音源为飞牛"),"early ownership");
+            m.owner="com.trim.music";
+          }
+          if(slow){
+            SystemClock.sleep(12400);
+            check(m.requests==1 && m.selectedCards==0 && losses.get()==0,"renewal before playback");
+            client.update(song(""));
+          }
+          await(()->m.selectedCards>0 && client.ownership().contains("当前音源为飞牛"),"selection or post-selection card missing");
+          check(m.requests==(restore?0:play || slow?2:1) && losses.get()==0,"unexpected requests or pause");
+        }
+        int n=m.requests,cards=m.published;
+        if(losses.get()>0)client.update(song("late"));
+        SystemClock.sleep(1150);
+        java.lang.reflect.Field field=CarMediaLink.class.getDeclaredField("worker");field.setAccessible(true);
+        java.util.concurrent.CountDownLatch idle=new java.util.concurrent.CountDownLatch(1);
+        ((Handler)field.get(client)).post(idle::countDown);
+        check(idle.await(3,java.util.concurrent.TimeUnit.SECONDS),"link worker did not settle");
+        test.runOnMainSync(()->{});
+        if(failure)check(m.requests==1 && m.refusals==(blocked?2:1) && m.selectedCards==(blocked || lost?0:1),"unbounded or stale refresh");
+        check(m.requests==n && m.published==cards && losses.get()==(silent || lost || expired || key.equals("source-stuck")?1:0)
+            && starts.get()==(restore?0:stall?2:1) && resumes.get()==0,"unexpected request, resume, loss or card");
+      }finally{
+        report.append(key+" requests="+m.requests+" reads="+m.ownerReads+" received="+m.published+" after selection="+m.selectedCards
+            +" losses="+losses+" starts="+starts+" rejected="+refused+" refusals="+m.refusals+" state="+client.ownership()+" ops="+m.operations+"\n");
+      }
+    }
+  }
+  /** A wake event may arrive without a new source callback or a player update. */
+  public static void recovery(Instrumentation test,Context ctx,MediaControllerCompat.TransportControls controls,
+      PendingIntent open,StringBuilder report)throws Exception{
+    java.util.List<String> failures=new java.util.ArrayList<>();
+    for(String scenario:new String[]{"type","card","wake","silent-return","selection","foreign","cancel"}){
+      MockCenter m=new MockCenter();
+      boolean selection=scenario.equals("selection"),cancel=scenario.equals("cancel");
+      m.owner=selection || cancel?"another.app":"com.trim.music";
+      if(scenario.equals("type"))m.refuseOnce=9;
+      if(scenario.equals("card"))m.refuseOnce=7;
+      AtomicInteger losses=new AtomicInteger(),resumes=new AtomicInteger();
+      try(CarMediaLink client=new CarMediaLink(ctx,controls,open,ignored->{})){
+        client.sourceLost=losses::incrementAndGet;
+        if(selection || cancel){
+          client.recover(true);
+          if(cancel)test.runOnMainSync(client::cancelStart);
+          client.recover(false);
+        }else client.update(new CarMediaLink.Info("a","paused","","",90000,0,false,null,""));
+        m.attach(client);await(()->m.registered,"registration");
+        // Selection sends once before 44 and once after confirmation. The
+        // mock counts both because it switches synchronously inside 6.
+        int cards=cancel?0:selection?2:1;
+        if(!cancel)await(()->m.selectedCards==(selection?2:1) && client.cardReport().contains("确认后 1"),"initial paused card");
+        if(scenario.equals("wake")){
+          m.refuseOnce=7;client.recover(false);cards++;
+          await(()->m.selectedCards==2,"wake refresh failed");
+        }
+        if(scenario.equals("silent-return") || scenario.equals("foreign")){
+          m.other();await(()->losses.get()==1,"takeover");int reads=m.ownerReads;
+          if(scenario.equals("silent-return")){m.owner="com.trim.music";cards++;}
+          client.ifOwner(resumes::incrementAndGet);client.recover(false);
+          await(()->m.ownerReads==reads+1,"missing read-only wake query");
+          if(cards==2)await(()->m.selectedCards==2,"silent return missing card");
+        }
+        SystemClock.sleep(1150);
+        check(m.requests==(selection?1:0) && m.selectedCards==cards && resumes.get()==0,"unexpected claim, resume or card");
+        check(m.refusals==(scenario.matches("type|card|wake")?1:0),"wrong rejection count");
+        if(cards>0)check(m.operations.contains(31) && m.operations.contains(11),"missing queue or clock");
+      }catch(AssertionError failure){failures.add(scenario+" "+failure.getMessage());}
+      report.append("recovery "+scenario+" claims="+m.requests+" reads="+m.ownerReads+" cards="+m.selectedCards+" refusals="+m.refusals+" ops="+m.operations+"\n");
+    }
+    check(failures.isEmpty(),failures.toString());
+  }
   public static void run(Instrumentation test,Context ctx,MediaControllerCompat.TransportControls controls,
       PendingIntent open)throws Exception{
     ApplicationInfo app=new ApplicationInfo();app.enabled=true;app.uid=11223;app.packageName="com.android.systemui";
@@ -44,7 +210,8 @@ public final class LinkProtocolChecks {
         check(ok,"accepted request");starts.incrementAndGet();client.playingSoon();
         client.update(song("[00:00.00]first"));
       }));
-      await(()->center.published>0 && center.requests==2,"delayed source grant");
+      await(()->center.published>0 && center.requests==2 && client.ownership().contains("当前音源为飞牛"),"delayed source grant");
+      await(()->client.cardReport().contains("确认后 1"),"one selected card after delayed grant");
       handle=center.info;
       for(int op:new int[]{1,33,39,40}){
         Parcel reply=MockCenter.call(handle,op,p->{if(op>=39)p.writeInt(2);});

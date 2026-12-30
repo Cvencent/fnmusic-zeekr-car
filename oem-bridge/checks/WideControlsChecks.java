@@ -24,6 +24,127 @@ final class WideControlsChecks {
     new WideControlsChecks(t).exercise();
   }
 
+  // Use the normal Flutter and car UI with the real fixture stream. The
+  // synthetic center accepts cards but switches independently of owner reads.
+  static void source(DriveChecks t)throws Exception{
+    WideControlsChecks check=new WideControlsChecks(t);
+    check.sourceHandoff();
+  }
+  private void sourceHandoff()throws Exception{
+    t.expect("source home",()->{
+      b=OemBridge.live;d=b==null?null:b.screen;
+      return t.center.registered && page(p->p.home() && track(p,"暮色公路")!=null && track(p,"海岸线")!=null);
+    });
+    if(t.center.requests!=0)throw new AssertionError("idle claim on open");
+    t.center.acceptForeignCard=true;t.center.keepOther=true;
+    rail("更多");menu("切到飞牛音源");
+    t.expect("foreign card accepted, no play",()->t.center.requests==1 && t.center.published>0 && t.center.selectedCards==0
+        && b.playbackReport().contains("其他音源") && !b.playing());
+    t.center.owner="com.trim.music";
+    t.expect("manual transfer refreshed paused card",()->t.center.selectedCards==1 && t.center.requests==1 && !b.playing());
+    t.center.other();
+    t.expect("user selected another app",()->b.playbackReport().contains("切换到其他"));
+    t.center.keepOther=false;
+    String title="暮色公路".equals(b.title)?"海岸线":"暮色公路";
+    flutter(title,p->track(p,title));
+    t.expect("stock tap reclaims source",()->b.playing() && title.equals(b.title) && b.position()>1000 && t.center.requests==2
+        && title.equals(t.center.title) && b.playbackReport().contains("当前音源为飞牛"));
+    t.center.other();
+    t.expect("takeover pauses real playback",()->!b.playing() && !b.loading() && b.playbackReport().contains("切换到其他"));
+    rail("更多");menu("大按钮布局");
+    String next=title.equals("暮色公路")?"海岸线":"暮色公路";
+    t.expect("large home target",()->{
+      View row=t.lookup(d.cockpit,next);
+      return d.cockpit.isShown() && d.cockpit.mode==Cockpit.HOME && row!=null && target(row,row.getWidth()/2,row.getHeight()/2);
+    });
+    tap();
+    t.expect("large tap reclaims source",()->b.playing() && next.equals(b.title) && b.position()>1000 && t.center.requests==3
+        && next.equals(t.center.title) && b.playbackReport().contains("当前音源为飞牛"));
+    t.runOnMainSync(()->{d.diagnostics();t.result.append(b.playbackReport()).append('\n');});
+    t.expect("diagnostic details visible",()->d.menu!=null && d.menu.isShowing() && d.menu.rows.getChildCount()>=2
+        && ((android.widget.TextView)d.menu.rows.getChildAt(1)).getText().toString().contains("本次查询 飞牛"));
+    if(t.center.requests!=3 || !b.playing())throw new AssertionError("diagnosis changed playback");
+    t.shot("source-diagnostics");
+    t.runOnMainSync(()->{d.menu.dismiss();b.pausePlayback();});
+  }
+
+  static void actions(DriveChecks t)throws Exception{
+    if(!Build.HARDWARE.matches("ranchu|goldfish"))throw new AssertionError("emulator only");
+    new WideControlsChecks(t).stockActions();
+  }
+  private void stockActions()throws Exception{
+    t.expect("stock actions fixture home",()->{
+      b=OemBridge.live;d=b==null?null:b.screen;
+      return t.center.registered && page(p->p.home() && track(p,"暮色公路")!=null && track(p,"海岸线")!=null);
+    });
+    flutter("媒体库",p->p.home()?p.action("媒体库"):null);
+    shuffleCollection("全部专辑","沿海日记",0);
+    shuffleCollection("歌单","沿海自驾",1);
+    flutter("首页",p->p.library()?p.action("首页"):null);
+    t.expect("home with roam",()->page(p->p.home() && p.action("漫游")!=null));
+    SystemClock.sleep(500);
+    t.expect("mode and browsing stay paused on other source",()->!b.playing() && !b.loading()
+        && t.center.requests==2 && "another.app".equals(t.center.owner));
+    flutter("漫游",p->p.home()?p.action("漫游"):null);
+    t.expect("roam claims source",()->t.center.requests==3 && "com.trim.music".equals(t.center.owner));
+    SystemClock.sleep(1200);
+    if(t.center.requests!=3)throw new AssertionError("duplicate roam claim");
+    t.result.append("roam requests=1 (fixture checks source only)\n");
+    t.center.other();
+  }
+  private void changeMode()throws Exception{
+    // The tab bar collapses the player to artwork. Open the queue on the detail page.
+    flutter("队列",p->{
+      Entry play=mini(p,"播放");if(play==null)return null;
+      Rect r=play.rect;
+      for(Entry e:p.items)if(e.tap() && e.label.isEmpty() && e.rect.left>=r.right && e.rect.left-r.right<r.height()
+          && Math.abs(e.rect.centerY()-r.centerY())<r.height()/3 && e.rect.width()==r.width() && e.rect.height()==r.height())return e;
+      return null;
+    });
+    t.expect("stock shuffle mode",()->queueTarget("随机播放",false));
+    SystemClock.sleep(450);
+    t.expect("settled queue header",()->queueTarget("随机播放",false));tap();
+    t.expect("mode changed",()->queueTarget("列表循环|单曲循环|顺序播放",true));tap();
+    t.expect("queue closed",()->page(p->!p.tabs() && p.collectionAction("播放")!=null && mini(p,"播放")!=null));
+    if(t.center.requests!=2 || b.playing())throw new AssertionError("mode change claimed source");
+  }
+  private boolean queueTarget(String modes,boolean close){
+    if(!wide())return false;
+    try{
+      Page p=d.cockpit.surface.snapshot();
+      if(!p.has("对话框") || !p.has("清空") || !p.has("关闭"))return false;
+      for(Entry e:p.items)if(e.tap() && e.label.matches("("+modes+")\\s*·\\s*16")){
+        if(!close)return target(MusicSurface.find(d.flutter),e.rect.centerX(),e.rect.centerY());
+        // Flutter reports the whole dismissible backdrop as Close. Its center
+        // overlaps a track, so tap the exposed area above the queue instead.
+        Entry backdrop=p.action("关闭");
+        int x=e.rect.centerX(),y=e.rect.top/2;
+        return backdrop!=null && backdrop.tap() && backdrop.rect.contains(x,y) && y>0 && y<e.rect.top-e.rect.height()
+            && target(MusicSurface.find(d.flutter),x,y);
+      }
+    }catch(ReflectiveOperationException|RuntimeException unavailable){return false;}
+    return false;
+  }
+  private void shuffleCollection(String category,String name,int before)throws Exception{
+    flutter(category,p->p.library()?p.action(category):null);
+    t.expect(category+" list",()->page(p->!p.tabs() && track(p,name)!=null));
+    SystemClock.sleep(450);
+    flutter(name,p->!p.tabs()?track(p,name):null);
+    t.expect(name+" play and shuffle",()->page(p->!p.tabs() && p.collectionAction("播放")!=null));
+    SystemClock.sleep(450);
+    if(t.center.requests!=before)throw new AssertionError("browse claimed source: "+name);
+    flutter(name+" 随机",p->p.collectionAction("播放")!=null?p.collectionAction("随机"):null);
+    t.expect(name+" shuffle claims once and plays",()->t.center.requests==before+1 && b.playing() && b.position()>1000
+        && !b.title.isEmpty() && b.title.equals(t.center.title) && "com.trim.music".equals(t.center.owner));
+    t.center.other();
+    t.expect(name+" takeover pauses",()->!b.playing() && !b.loading() && page(p->mini(p,"播放")!=null));
+    if(category.equals("歌单"))changeMode();
+    rail("返回");
+    t.expect(category+" list restored",()->page(p->!p.tabs() && p.collectionAction("播放")==null && track(p,name)!=null));
+    SystemClock.sleep(450);rail("返回");
+    t.expect(category+" back to library",()->page(Page::library));
+  }
+
   private boolean wide(){
     return d!=null && d.originalWide() && d.original!=null && d.original.isShown()
         && d.original.getWidth()>0 && d.original.getRight()<=d.flutter.getLeft()

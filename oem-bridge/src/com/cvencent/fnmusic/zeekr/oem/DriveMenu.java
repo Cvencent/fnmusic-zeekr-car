@@ -32,10 +32,11 @@ final class DriveMenu extends Dialog {
     w.setDimAmount(.58f);w.setGravity(Gravity.CENTER);w.setWindowAnimations(0);
     setCanceledOnTouchOutside(true);
   }
-  void note(String message){
+  TextView note(String message){
     TextView note=d.label(message,17,Deck.SOFT);note.setSingleLine(false);note.setEllipsize(null);
     note.setLineSpacing(d.dp(4),1);note.setPadding(d.dp(6),d.dp(6),d.dp(6),d.dp(12));
     rows.addView(note,new LinearLayout.LayoutParams(-1,-2));
+    return note;
   }
   void item(String title,String value,boolean active,Runnable action){
     LinearLayout row=d.row();row.setBackground(active?d.glass.surface(16,true):d.ripple(0,16));

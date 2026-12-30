@@ -342,7 +342,10 @@ final class Cockpit extends FrameLayout {
     if(dest==goal)return;
     d.b.cancelStart();
     if(d.b.queueBusy())d.b.nativeQueue.cancel();
-    if(mode==dest && goal==0 && leaving==0){if(dest==SEARCH){query.requestFocus();keyboard(true);}return;}
+    if(mode==dest && goal==0 && leaving==0){
+      if(dest==SEARCH && !d.b.searching()){query.requestFocus();keyboard(true);}
+      return;
+    }
     cancelDismiss();if(mode==SEARCH || preview==SEARCH)keyboard(false);
     discardPreview();goal=dest;steps=0;after=0;pendingPlay="";goalDeadline=SystemClock.uptimeMillis()+12000;
     selectTab(dest);previewTab(dest);navPending(true);schedule(0);
@@ -718,7 +721,23 @@ final class Cockpit extends FrameLayout {
     d.root.postDelayed(new Runnable(){
       boolean submittedVoice,retried,waitingInput;long waitUntil;
       int inputAttempt,inputSerial;
-      String previousResults;
+      String previousResults,albumFrame;
+      long albumSince;
+      int albumSamples;
+      boolean albumReady(Page p,String results,long now){
+        // The IME can be gone before Flutter expands the list. A clipped old
+        // result set can also look new when it loses its last visible rows.
+        WindowInsets insets=getRootWindowInsets();
+        if(Build.VERSION.SDK_INT>=30 && insets!=null && insets.isVisible(WindowInsets.Type.ime())){
+          albumFrame=null;
+          if(inputSerial==editSerial && getWindowInsetsController()!=null)getWindowInsetsController().hide(WindowInsets.Type.ime());
+          return false;
+        }
+        String key=p.width+"/"+p.height+"/"+p.listOffset+"/"+p.listEnd+"/"+(p.songList==null?"":p.songList.rect)+"/"+results;
+        if(!key.equals(albumFrame)){albumFrame=key;albumSince=now;albumSamples=1;return false;}
+        // Give a still-scrollable viewport more time to regain its full height.
+        return ++albumSamples>=3 && now-albumSince>=(p.listEnd>p.listOffset+1?1400:350);
+      }
       String resultKey(Page page){StringBuilder key=new StringBuilder();for(Entry row:tracks(page))key.append(row.label).append('\u0001');return key.toString();}
       public void run(){
         if(serial!=voiceSerial || !d.b.pending(req) || !isAttachedToWindow())return;
@@ -767,12 +786,15 @@ final class Cockpit extends FrameLayout {
               // Read the host directly. Its accessibility tree can already be current while the
               // landscape list still awaits its next render on the UI thread.
               try{resultsPage=surface.snapshot();}catch(ReflectiveOperationException|RuntimeException ignored){resultsPage=null;}
-              if(resultsPage==null || !surface.hasQuery(resultsPage,req.keyword())){d.root.postDelayed(this,150);return;}
+              if(resultsPage==null || !surface.hasQuery(resultsPage,req.keyword())){albumFrame=null;d.root.postDelayed(this,150);return;}
               String results=resultKey(resultsPage);
-              if(results.isEmpty() || previousResults.equals(results)){
+              boolean album=req.ticket!=0 && req.albumSearch();
+              if(results.isEmpty() || previousResults.equals(results) || (album && previousResults.startsWith(results))){
+                albumFrame=null;
                 if(!retried && now-waitUntil>=2000){retried=true;submittedVoice=false;EventLog.log("搜索","结果尚未更新，重新提交一次");}
                 d.root.postDelayed(this,150);return;
               }
+              if(album && !albumReady(resultsPage,results,now)){d.root.postDelayed(this,150);return;}
             }
             if(!group.isEmpty()){
               if((mode==TRACKS || mode==DETAIL) && requested.equals(group)){

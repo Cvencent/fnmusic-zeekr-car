@@ -119,12 +119,14 @@ public final class OriginalControls extends LinearLayout {
     }
     if(p.editors>1 || p.has("对话框") || p.width!=d.flutter.getWidth() || p.height!=d.flutter.getHeight())return;
     int mode=d.cockpit.identify(p);
+    Entry roam=p.home()?p.action("漫游"):null;
+    Entry shuffle=!p.tabs() && p.collectionAction("播放")!=null?p.collectionAction("随机"):null;
     for(Entry node:p.items){
       if(!node.tap() || node.edit || !node.rect.contains((int)x,(int)y))continue;
       if(node.label.equals("暂停")){d.b.pauseRequested();return;}
       boolean albumRow=!p.tabs() && p.collectionAction("播放")!=null && node.rect.top>=p.collectionAction("播放").rect.bottom
           && node.title().matches("-|[0-9]{1,3}") && node.rect.width()>p.width*.7f;
-      if(node.label.matches("播放|播放全部|随机播放|下一首|上一首") ||
+      if(node==roam || node==shuffle || node.label.matches("播放|播放全部|随机播放|下一首|上一首") ||
           ((albumRow || mode==Cockpit.HOME || mode==Cockpit.SEARCH || mode==Cockpit.TRACKS || mode==Cockpit.DETAIL)
           && song(node) && node.rect.bottom<p.height-d.dp(48) && x<node.rect.right-d.dp(46))){
         d.b.originalPlayTapped();d.b.originalSourceRequest();return;

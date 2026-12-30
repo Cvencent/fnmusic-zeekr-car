@@ -16,6 +16,39 @@ final class LoadingChecks {
         .setActions(ACTION_PLAY|ACTION_PAUSE).setState(code,42000,code==STATE_PLAYING?1:0).build()));
     t.expect("session state "+code,()->OemBridge.live.state.getState()==code);
   }
+  static void resume(DriveChecks t)throws Exception{
+    OemBridge b=OemBridge.live;
+    t.expect("active session",()->b.playing() && t.center.registered && t.center.published>0);
+    for(int code:new int[]{STATE_PAUSED,STATE_BUFFERING,STATE_CONNECTING}){
+      t.center.speak(0x2000002,new org.json.JSONObject());
+      t.expect("voice pause",()->b.state.getState()==STATE_PAUSED && t.center.answer.contains("暂停"));
+      int calls=t.playCalls,requests=t.center.requests;
+      if(code!=STATE_PAUSED)state(t,code);
+      t.center.speak(0x4000001,new org.json.JSONObject());
+      // Ensure the main thread consumes Play while the late buffer is visible.
+      main(t,()->{});
+      if(code!=STATE_PAUSED){
+        check(t.playCalls==calls,"play dispatched inside buffer");
+        state(t,STATE_PAUSED);
+      }
+      t.expect("voice reply",()->!t.center.answer.isEmpty());
+      t.result.append("resume from "+code+" play calls="+(t.playCalls-calls)+" source requests="+(t.center.requests-requests)+" reply="+t.center.answer+"\n");
+      main(t,()->check(b.playing() && t.center.answer.contains("正在播放") && t.playCalls==calls+1
+          && t.center.requests==requests+1,"explicit resume lost or duplicated"));
+    }
+    // A newer Pause must cancel any deferred resume.
+    main(t,b::pausePlayback);t.expect("pause for cancellation",()->b.state.getState()==STATE_PAUSED);
+    state(t,STATE_BUFFERING);int calls=t.playCalls,requests=t.center.requests;
+    t.center.widget(41,0,0,"");main(t,b::pausePlayback);
+    t.expect("cancelled play callback",()->t.center.widgetCode!=0);
+    main(t,()->check(!b.playing() && t.center.widgetCode==400 && t.playCalls==calls && t.center.requests==requests,"resumed after cancel"));
+    state(t,STATE_CONNECTING);
+    int serial=b.playGeneration();
+    t.center.widget(41,0,0,"");main(t,()->{});t.center.other();
+    t.expect("another source cancels resume",()->b.playGeneration()!=serial && t.center.widgetCode==400);
+    state(t,STATE_PAUSED);
+    main(t,()->check(!b.playing() && t.playCalls==calls && t.center.requests==requests,"resumed after loss"));
+  }
   static void run(DriveChecks t)throws Exception{
     OemBridge b=OemBridge.live;
     t.expect("playing fixture",()->b.playing() && !b.loading());
@@ -89,6 +122,22 @@ final class LoadingChecks {
       java.util.List<android.support.v4.media.session.MediaSessionCompat.QueueItem> queue=b.queue;
       PlaybackStateCompat state=b.state;
       try{
+        // A delayed zero-position PLAYING report can precede the first decoder sample.
+        long now=android.os.SystemClock.elapsedRealtime();
+        b.state=new PlaybackStateCompat.Builder().setState(STATE_PLAYING,0,1f,now-1900).build();
+        long estimated=b.position();
+        b.state=new PlaybackStateCompat.Builder().setState(STATE_PLAYING,200,1f,now).build();
+        long corrected=b.position();
+        t.result.append("delayed start display="+estimated+" corrected="+corrected+"\n");
+        check(estimated-corrected<=350,"stale zero position ran ahead of playback");
+        b.state=new PlaybackStateCompat.Builder().setState(STATE_PLAYING,1470,1f,now-6128).build();
+        check(b.position()>=1470 && b.position()<=1720,"unbuffered start ran ahead of decoder");
+        b.state=new PlaybackStateCompat.Builder().setState(STATE_PLAYING,40000,1f,now-1900).build();
+        check(b.position()>=41900,"steady playback clock frozen");
+        b.state=new PlaybackStateCompat.Builder().setState(STATE_PAUSED,5000,0,now).build();
+        check(b.position()==5000,"backward seek ignored");
+        b.state=new PlaybackStateCompat.Builder().setState(STATE_BUFFERING,0,0,now).build();
+        check(b.position()==0,"replay during buffer ignored");
         b.title="";
         b.state=new PlaybackStateCompat.Builder().setState(STATE_BUFFERING,42000,0).setActions(0).build();
         check(!queue.isEmpty() && b.skipAvailable(true) && b.skipAvailable(false),"queue lost transports on empty metadata");

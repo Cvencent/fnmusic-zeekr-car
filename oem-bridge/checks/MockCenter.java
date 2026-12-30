@@ -16,6 +16,11 @@ public final class MockCenter {
   public volatile JSONObject response;
   public volatile int published,queueCount,requests,infoChanges;
   public volatile boolean readLyricsOnClock,echoSelection,unknownOwner;
+  // A center can cache the expanded card before it routes the selected source.
+  public volatile boolean acceptForeignCard,keepOther;
+  public volatile int ownerReads,selectedCards,refusals;
+  public volatile int refuseOnce,refuseAlways;
+  public volatile String observedOwner="";
   public volatile String clockLyric="";
   public IBinder queryInfo()throws RemoteException{return endpoint(control,10);}
   public void grantAgain()throws RemoteException{
@@ -25,6 +30,7 @@ public final class MockCenter {
   public final List<Integer> operations=new java.util.concurrent.CopyOnWriteArrayList<>();
   final IBinder token=new Binder();
   public volatile boolean holdRegistration,refuseType,failProgress,failInfo,delayOwner;
+  public volatile int stallFromRequest;
   public volatile CountDownLatch slowInfo,holdRenewal;
   public final CountDownLatch renewing=new CountDownLatch(1);
   public final CountDownLatch cardEntered=new CountDownLatch(1);
@@ -97,6 +103,11 @@ public final class MockCenter {
       in.enforceInterface(getInterfaceDescriptor());out.writeNoException();operations.add(op);
       if(op==33){out.writeStrongBinder(recovery);return true;}
       require(in.readStrongBinder()==token);
+      if(op==refuseOnce || op==refuseAlways){
+        refuseOnce=0;refusals++;
+        if(op==9)return false;
+        require(op==7);out.writeInt(0);return true;
+      }
       switch(op){
         case 5:out.writeInt(1);break;
         case 6:
@@ -106,30 +117,34 @@ public final class MockCenter {
             renewing.countDown();
             holdRenewal.await(5,java.util.concurrent.TimeUnit.SECONDS);
           }catch(InterruptedException ex){Thread.currentThread().interrupt();}
-          if(!deny && (!delayOwner || requests>1))owner="com.trim.music";
+          if(!deny && !keepOther && (!delayOwner || requests>1))owner="com.trim.music";
           out.writeInt(deny?0:1);break;
         case 8:require(in.createIntArray()[0]==6);break;
-        case 9:require(in.readInt()==6 && (delayOwner || owner.equals("com.trim.music")));if(refuseType)return false;break;
+        case 9:require(in.readInt()==6 && (acceptForeignCard || delayOwner || owner.equals("com.trim.music")));if(refuseType)return false;break;
         case 7:
-          if(delayOwner && !owner.equals("com.trim.music")){out.writeInt(0);break;}
-          require(owner.equals("com.trim.music"));
+          if(!acceptForeignCard && delayOwner && !owner.equals("com.trim.music")){out.writeInt(0);break;}
+          require(acceptForeignCard || owner.equals("com.trim.music"));
           if(failInfo)throw new RemoteException("card read failed");
-          if(slowInfo!=null)try{
+          if(slowInfo!=null && requests>=stallFromRequest)try{
             cardEntered.countDown();
             slowInfo.await(6,java.util.concurrent.TimeUnit.SECONDS);
           }catch(InterruptedException ex){Thread.currentThread().interrupt();}
           finally{slowInfo.countDown();}
           IBinder next=in.readStrongBinder();if(info!=null && info!=next)infoChanges++;
-          info=next;title=field(info,2);lyric=field(info,12);published++;out.writeInt(1);break;
+          info=next;title=field(info,2);lyric=field(info,12);
+          if(owner.equals("com.trim.music"))selectedCards++;
+          published++;out.writeInt(1);break;
         case 11:
           if(failProgress)throw new RemoteException("progress failed");require(in.readLong()>=0);
           if(readLyricsOnClock && info!=null)clockLyric=field(info,12);
           break;
         case 31:require(in.readInt()==6 && in.readInt()==0);queueCount=in.readInt();break;
         case 44:
+          String observed=unknownOwner?"":owner;
+          observedOwner=observed;ownerReads++;
           Runnable callback=onFirstOwnerRead;onFirstOwnerRead=null;
           if(callback!=null)callback.run();
-          out.writeString(unknownOwner?"":owner);break;
+          out.writeString(observed);break;
         default:return false;
       }return true;
     }

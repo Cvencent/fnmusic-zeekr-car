@@ -20,7 +20,7 @@ final class NativeSettings {
     menu.show();
   }
 
-  private static String versions(Context context){
+  static String versions(Context context){
     try{
       String pkg=context.getPackageName();
       String name=context.getPackageManager().getPackageInfo(pkg,0).versionName;

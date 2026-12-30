@@ -79,7 +79,8 @@ public final class DriveChecks extends Instrumentation {
     expect("progress exception observed",()->starts.size()==2);
     long afterClock=SystemClock.elapsedRealtime();
     expect("clock failure reached",()->SystemClock.elapsedRealtime()-afterClock>700 && EventLog.recent().contains("进度上报失败"));
-    cold.failProgress=false;cold.slowInfo=new CountDownLatch(1);
+    // Stall the next request's card, not a pending refresh from the previous grant.
+    cold.failProgress=false;cold.stallFromRequest=cold.requests+1;cold.slowInfo=new CountDownLatch(1);
     try{
       runOnMainSync(()->b.beforePlay(()->starts.add(true),error->starts.add(false)));
       if(!cold.cardEntered.await(4,TimeUnit.SECONDS))throw new AssertionError("card stall not reached");
@@ -106,6 +107,8 @@ public final class DriveChecks extends Instrumentation {
   }
   void cardRefresh()throws Exception{
     expect("initial timed lyrics",()->center.info!=null && center.queueCount==2 && center.lyric.contains("[00:40.000]第二段"));
+    // Complete the initial selection before counting cards caused by lyric changes.
+    expect("initial owner confirmed",()->b.playbackReport().contains("当前音源为飞牛") && center.selectedCards>0);
     IBinder identity=center.info;
     if(center.queryInfo()!=identity || center.number(31)!=0 || center.number(32)!=0)throw new AssertionError("playback handle or defaults");
     String icon=center.text(26);
@@ -393,17 +396,19 @@ public final class DriveChecks extends Instrumentation {
       });
       expect("latest system request wins",()->b.playing() && b.title.equals("暮色公路") && b.position()>1000 && center.requests==before+1);
       runOnMainSync(b::pausePlayback);
-    }else if(extraFixture.equals("voice-album")){
+    }else if(extraFixture.equals("voice-album") || extraFixture.equals("voice-album-last")){
       center.speak(0x4000010,new org.json.JSONObject().put("albumName","天际线").put("listFeedBack",true));
-      expect("album response",()->!center.answer.isEmpty());
+      albumResponse("album response",c);
       checkAlbum("天际线","北岸乐队",before);
       center.speak(0x4000020,new org.json.JSONObject().put("artistName","旅人").put("albumName","沿海日记").put("listFeedBack",true));
-      expect("artist album response",()->!center.answer.isEmpty());
+      albumResponse("artist album response",c);
       checkAlbum("沿海日记","旅人",before);
       org.json.JSONObject data=new org.json.JSONObject(center.response.getString("searchResult")).getJSONObject("data");
-      org.json.JSONObject picked=data.getJSONArray("mediaItems").getJSONObject(0);
+      boolean last=extraFixture.equals("voice-album-last");
+      String selectedTitle=last?"启程":"暮色公路";
+      org.json.JSONObject picked=data.getJSONArray("mediaItems").getJSONObject(last?3:0);
       center.speak(0x4400000,new org.json.JSONObject().put("searchId",data.getString("searchId")).put("contentId",picked.getString("id")).put("userSelect",1));
-      expect("explicit album result plays",()->b.playing() && b.title.equals("暮色公路") && b.artist.equals("旅人") && center.answer.equals("正在播放暮色公路"));
+      expect("explicit album result plays "+selectedTitle,()->b.playing() && b.title.equals(selectedTitle) && b.artist.equals("旅人") && center.answer.equals("正在播放"+selectedTitle) && b.state.getPosition()>500);
       runOnMainSync(b::pausePlayback);
     }else{
       int op=extraFixture.equals("voice-history")?0x4100000:extraFixture.equals("voice-favorites")?0x4000100:0x4000200;
@@ -419,6 +424,24 @@ public final class DriveChecks extends Instrumentation {
     }
     result.append(extraFixture+" passed\n");
   }
+  void albumResponse(String name,Cockpit c)throws Exception{
+    long start=SystemClock.elapsedRealtime();
+    String[] last={""};
+    expect(name,()->{
+      if(c.mode==Cockpit.SEARCH)try{
+        MusicSurface.Page p=c.surface.snapshot();
+        StringBuilder frame=new StringBuilder().append(p.width).append('x').append(p.height).append(" list=").append(p.listOffset).append('/').append(p.listEnd);
+        WindowInsets insets=c.getRootWindowInsets();
+        if(Build.VERSION.SDK_INT>=30 && insets!=null)frame.append(" ime=").append(insets.getInsets(WindowInsets.Type.ime()).bottom);
+        if(p.songList!=null)frame.append(" viewport=").append(p.songList.rect.toShortString());
+        for(MusicSurface.Entry e:c.tracks(p))frame.append(' ').append(e.id).append('/').append(e.title()).append('@').append(e.rect.top).append('-').append(e.rect.bottom);
+        if(!last[0].contentEquals(frame)){
+          last[0]=frame.toString();result.append("album +").append(SystemClock.elapsedRealtime()-start).append(' ').append(frame).append('\n');
+        }
+      }catch(ReflectiveOperationException | RuntimeException ignored){}
+      return !center.answer.isEmpty();
+    });
+  }
   void checkAlbum(String album,String artist,int before)throws Exception{
     if(!center.answer.equals("-10000") || center.requests!=before || b.playing()){
       runOnMainSync(()->{for(MusicSurface.Entry e:d.cockpit.tracks(d.cockpit.current))result.append(e.label.replace('\n','|')+"\n");});
@@ -427,7 +450,12 @@ public final class DriveChecks extends Instrumentation {
     org.json.JSONArray songs=new org.json.JSONObject(center.response.getString("searchResult")).getJSONObject("data").getJSONArray("mediaItems");
     if(!album.equals(d.cockpit.submitted))throw new AssertionError("wrong album keyword");
     List<String> expected=album.equals("天际线")?Arrays.asList("海岸线","山海之间","灯塔","雾中的桥"):Arrays.asList("暮色公路","北岸来信","晚霞","启程");
-    if(songs.length()!=expected.size())throw new AssertionError("album size "+songs.length());
+    org.json.JSONArray ids=center.response.getJSONArray("contentIdList");
+    result.append("album ").append(album).append(" ids=").append(ids.length()).append(" rows=");
+    for(int i=0;i<songs.length();i++)result.append(songs.getJSONObject(i).getString("songName")).append(' ');
+    result.append('\n');
+    if(songs.length()!=expected.size() || ids.length()!=songs.length())throw new AssertionError("album size "+songs.length());
+    for(int i=0;i<songs.length();i++)if(!ids.getString(i).equals(songs.getJSONObject(i).getString("id")))throw new AssertionError("album id order");
     for(int i=0;i<songs.length();i++){
       org.json.JSONObject row=songs.getJSONObject(i);
       if(!expected.get(i).equals(row.getString("songName")) || !artist.equals(row.getString("singerName")) || !row.getString("albumName").isEmpty())throw new AssertionError("wrong album candidate or invented album");
@@ -726,6 +754,13 @@ public final class DriveChecks extends Instrumentation {
     center.speak(0x10000002,new org.json.JSONObject());expect("ask singer",()->center.answer.contains("旅人"));
     center.speak(0x2000002,new org.json.JSONObject());expect("pause acknowledged",()->!b.playing() && center.answer.contains("暂停"));
     center.speak(0x4000001,new org.json.JSONObject());expect("plain play acknowledged",()->b.playing() && center.answer.contains("正在播放"));
+    for(int i=0;i<3;i++){
+      center.speak(0x2000002,new org.json.JSONObject());
+      expect("repeat pause "+i,()->b.state.getState()==STATE_PAUSED && center.answer.contains("暂停"));
+      long at=b.state.getPosition();
+      center.speak(0x4000001,new org.json.JSONObject());
+      expect("repeat play "+i,()->b.playing() && !b.loading() && center.answer.contains("正在播放") && b.state.getPosition()>at+500);
+    }
     center.other();expect("other source pauses FN",()->!b.playing());
     center.deny=true;int before=center.requests;
     center.select(6);expect("source refusal handled",()->center.requests>before && !b.playing() && b.status.contains("未授予"));
@@ -815,14 +850,14 @@ public final class DriveChecks extends Instrumentation {
     focusTest=args!=null && "focus".equals(args.getString("fixture"));
     voiceListTest=args!=null && "voice-list".equals(args.getString("fixture"));
     String key=args==null?"":args.getString("fixture","");
-    if(key.matches("intent-controls|voice-album|voice-history|voice-favorites|voice-downloads|voice-guards|voice-expiry|voice-chart|overlay-life|voice-background|session-probe"))extraFixture=key;
-    originalTest=key.matches("original-wide|wide-controls|wide-voice|wide-queue|wide-continuous|wide-settings|stream");
+    if(key.matches("intent-controls|voice-album|voice-album-last|voice-history|voice-favorites|voice-downloads|voice-guards|voice-expiry|voice-chart|overlay-life|voice-background|session-probe"))extraFixture=key;
+    originalTest=key.matches("original-wide|wide-controls|wide-source|wide-actions|wide-voice|wide-queue|wide-continuous|wide-settings|stream");
     if(originalTest)playerCase=key;
-    if(key.matches("player-tabs|overlay-player|card-refresh|loading")){protocolTest=true;playerCase=key;}
+    if(key.matches("player-tabs|overlay-player|card-refresh|loading|voice-resume|source-(all|recovery|manual|delayed|stuck|late|silent|slow|restore|race|cancel|denied|twice|return|replay|type|card|blocked|lost|expired|stall)")){protocolTest=true;playerCase=key;}
     if(key.equals("source-start")){protocolTest=true;sourceTest=true;}
     if(key.equals("cold-play") || key.equals("cold-widget")){centerTest=true;coldTest=true;widgetStart=key.equals("cold-widget");}
     if(key.equals("widget-series")){protocolTest=true;repeatWidget=true;}
-    if(centerTest || protocolTest || modeTest || voiceListTest || !extraFixture.isEmpty() || key.matches("wide-voice|wide-queue|wide-continuous"))center.install();start();
+    if(centerTest || protocolTest || modeTest || voiceListTest || !extraFixture.isEmpty() || key.matches("wide-source|wide-actions|wide-voice|wide-queue|wide-continuous"))center.install();start();
   }
   boolean clears(View control, View dock) {
     Rect bounds=new Rect(), strip=new Rect();
@@ -1038,23 +1073,39 @@ public final class DriveChecks extends Instrumentation {
   void singleTrackStart(Cockpit c) throws Exception {
     int[] baseline=new int[2];
     runOnMainSync(()->{baseline[0]=b.touchDispatches;baseline[1]=b.hiddenClicks;});
+    org.json.JSONObject prior=StreamChecks.fixtureStatus().getJSONObject("counts");
     click("海岸线");
     long[] progress={-1,0,0,0};
+    long[] raw={-1,0,0};
+    String[] track={null};
     expect("one song start observation",()->{
       long now=SystemClock.elapsedRealtime();
       if(progress[0]<0){
         if(!b.playing() || !b.title.equals("海岸线") || !b.artist.equals("北岸乐队"))return false;
         progress[0]=now;progress[1]=b.position();
       }
-      if(!b.title.equals("海岸线"))return true;
-      long pos=b.position();
+      if(track[0]==null)track[0]=b.id;
+      if(!b.title.equals("海岸线") || !Objects.equals(track[0],b.id) || b.state==null){raw[2]=Long.MAX_VALUE;return true;}
+      PlaybackStateCompat s=b.state;
+      long pos=b.position(),at=s.getPosition(),stamp=s.getLastPositionUpdateTime();
+      if(raw[0]<0)raw[0]=at;
+      raw[2]=Math.max(raw[2],raw[1]-at);raw[1]=Math.max(raw[1],at);
+      result.append("clock t=").append(now).append(" state=").append(s.getState()).append(" raw=").append(at)
+          .append(" display=").append(pos).append(" stamp=").append(stamp).append(" age=").append(now-stamp)
+          .append(" speed=").append(s.getPlaybackSpeed()).append(" buffer=").append(s.getBufferedPosition())
+          .append(" queueId=").append(s.getActiveQueueItemId()).append(" session=").append(System.identityHashCode(b.controls))
+          .append(" serial=").append(b.playGeneration()).append(" loading=").append(b.loading()).append('\n');
       progress[3]=Math.max(progress[3],progress[2]-pos);
       progress[2]=Math.max(progress[2],pos);
       return now-progress[0]>=4500;
     });
     int sent=b.touchDispatches-baseline[0],hidden=b.hiddenClicks-baseline[1];
     result.append("touchDispatches="+sent+" hiddenClicks="+hidden+" firstMs="+progress[1]+" peakMs="+progress[2]+" maxBackstepMs="+progress[3]+"\n");
-    if(sent!=1 || progress[3]>350 || progress[2]-progress[1]<3000 || !b.playing() || !b.title.equals("海岸线"))throw new AssertionError("single tap replay or stall");
+    org.json.JSONObject after=StreamChecks.fixtureStatus().getJSONObject("counts");
+    int starts=after.optInt("transcode")-prior.optInt("transcode"),first=after.optInt("fn22seg00.ts")-prior.optInt("fn22seg00.ts");
+    result.append("rawAdvance="+(raw[1]-raw[0])+" rawBackstep="+raw[2]+" transcode="+starts+" firstSegment="+first+"\n");
+    if(sent!=1 || progress[3]>350 || progress[2]-progress[1]<3000 || !b.playing() || !b.title.equals("海岸线")
+        || raw[2]>350 || raw[1]-raw[0]<3000 || starts>1 || first>1)throw new AssertionError("single tap replay or stall");
     expect("mini player pause available",()->c.play.isEnabled() && c.play.isShown());
   }
   void metadataTypes() throws Exception {
@@ -1271,6 +1322,22 @@ public final class DriveChecks extends Instrumentation {
       if(!android.os.Build.HARDWARE.matches("ranchu|goldfish"))throw new AssertionError("disposable AVD required");
       android.content.SharedPreferences layout=ctx.getSharedPreferences("drive_layout",Context.MODE_PRIVATE);
       originalSetting=layout.contains("officialLandscape")?layout.getBoolean("officialLandscape",true):null;
+      // The batch tests the Binder transport without competing with a second
+      // synthetic player and Flutter renderer. Individual cases still run in the UI.
+      if("source-all".equals(playerCase) || "source-recovery".equals(playerCase)){
+        runOnMainSync(()->session=new MediaSessionCompat(ctx,"source-batch"));
+        Intent launch=ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+        PendingIntent open=PendingIntent.getActivity(ctx,1,launch,PendingIntent.FLAG_IMMUTABLE);
+        if("source-recovery".equals(playerCase)){
+          com.cvencent.fnmusic.zeekr.car.media.LinkProtocolChecks.recovery(this,ctx,session.getController().getTransportControls(),open,result);
+          result.append("source-recovery passed\n");code=Activity.RESULT_OK;return;
+        }
+        String cases="delayed card type blocked lost replay stall manual late race silent restore stuck cancel denied twice return slow expired";
+        for(String name:cases.split(" ")){
+          com.cvencent.fnmusic.zeekr.car.media.LinkProtocolChecks.ownership(this,ctx,session.getController().getTransportControls(),open,"source-"+name,result);
+        }
+        result.append("source-all passed\n");code=Activity.RESULT_OK;return;
+      }
       layout.edit().putBoolean("officialLandscape",originalTest).commit();
       ctx.startActivity(new Intent().setClassName(ctx,"com.trim.music.SplashActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
       if(originalTest){
@@ -1278,6 +1345,8 @@ public final class DriveChecks extends Instrumentation {
         if(playerCase.equals("wide-settings"))settingsEntry();
         else if(playerCase.equals("stream"))StreamChecks.run(this);
         else if(playerCase.equals("wide-controls"))WideControlsChecks.run(this);
+        else if(playerCase.equals("wide-source"))WideControlsChecks.source(this);
+        else if(playerCase.equals("wide-actions"))WideControlsChecks.actions(this);
         else if(playerCase.equals("wide-voice"))WideMediaChecks.voice(this);
         else if(playerCase.equals("wide-queue"))WideMediaChecks.queue(this);
         else if(playerCase.equals("wide-continuous"))WideMediaChecks.continuous(this);
@@ -1323,9 +1392,14 @@ public final class DriveChecks extends Instrumentation {
       expect("metadata, art and progress", () -> b.art!=null && d.title.getText().toString().equals("暮色公路") && b.position()>42250 && d.seek.getProgress()>0 && d.cover.getHeight()>0);
       if(!playerCase.isEmpty()){
         if(playerCase.equals("loading"))LoadingChecks.run(this);
+        else if(playerCase.equals("voice-resume"))LoadingChecks.resume(this);
         else if(playerCase.equals("overlay-player"))CaptionChecks.run(this);
         else if(playerCase.equals("player-tabs"))PlayerChecks.run(this);
-        else cardRefresh();
+        else if(playerCase.startsWith("source-")){
+          Intent launch=b.ctx.getPackageManager().getLaunchIntentForPackage(b.ctx.getPackageName());
+          PendingIntent open=PendingIntent.getActivity(b.ctx,1,launch,PendingIntent.FLAG_IMMUTABLE);
+          com.cvencent.fnmusic.zeekr.car.media.LinkProtocolChecks.ownership(this,b.ctx,b.controls,open,playerCase,result);
+        }else cardRefresh();
         result.append(playerCase+" passed\n");code=Activity.RESULT_OK;return;
       }
       if (protocolTest) {if(sourceTest)sourceCheck();else if(repeatWidget)widgetSeries();else protocolCheck();code=Activity.RESULT_OK;return;}
