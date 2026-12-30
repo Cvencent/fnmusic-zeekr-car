@@ -15,7 +15,7 @@ public final class MockCenter {
   public volatile String owner="another.app", answer="", lyric="", title="";
   public volatile JSONObject response;
   public volatile int published,queueCount,requests,infoChanges;
-  public volatile boolean readLyricsOnClock;
+  public volatile boolean readLyricsOnClock,echoSelection,unknownOwner;
   public volatile String clockLyric="";
   public IBinder queryInfo()throws RemoteException{return endpoint(control,10);}
   public void grantAgain()throws RemoteException{
@@ -101,6 +101,7 @@ public final class MockCenter {
         case 5:out.writeInt(1);break;
         case 6:
           requests++;
+          if(echoSelection)require(select(6));
           if(holdRenewal!=null)try{
             renewing.countDown();
             holdRenewal.await(5,java.util.concurrent.TimeUnit.SECONDS);
@@ -128,7 +129,7 @@ public final class MockCenter {
         case 44:
           Runnable callback=onFirstOwnerRead;onFirstOwnerRead=null;
           if(callback!=null)callback.run();
-          out.writeString(owner);break;
+          out.writeString(unknownOwner?"":owner);break;
         default:return false;
       }return true;
     }

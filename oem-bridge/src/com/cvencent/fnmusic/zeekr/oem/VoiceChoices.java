@@ -45,7 +45,7 @@ final class VoiceChoices {
   MusicSurface.Entry resolve(Cockpit current,String search,String chosen){
     Row row=items.get(chosen);
     if(row==null || current!=host || SystemClock.elapsedRealtime()>=expires || (!search.isEmpty() && !searchId.equals(search))
-        || current.manual || current.goal!=0 || current.leaving!=0 || current.mode!=Cockpit.SEARCH || !current.isShown()
+        || current.manual || current.goal!=0 || current.leaving!=0 || current.mode!=Cockpit.SEARCH || !current.musicVisible()
         || !current.d.host.hasWindowFocus() || !query.equals(current.submitted) || !query.contentEquals(current.query.getText()))return null;
     try{
       MusicSurface.Page page=current.surface.snapshot();

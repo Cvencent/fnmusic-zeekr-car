@@ -19,7 +19,7 @@ final class MusicSurface {
       this.id=id; this.actions=actions; this.label=label; this.rect=rect; this.edit=edit;
     }
     boolean tap(){return (actions & 1)!=0;}
-    String title(){return label.split("\n",2)[0].trim();}
+    String title(){int i=label.indexOf('\n');return (i<0?label:label.substring(0,i)).trim();}
     String sub(){int i=label.indexOf('\n');return i<0?"":label.substring(i+1).trim().replace('\n',' ');}
   }
   static final class Page {
@@ -62,9 +62,18 @@ final class MusicSurface {
       return null;
     }
     Entry glass(){
-      if(!home()&&!library())return null;
-      for(Entry e:items) if(e.tap() && (e.label.isEmpty()||e.label.equals("搜索")) && e.rect.centerX()>width*.86 && e.rect.top<height*.26 && e.rect.width()<width*.17 && e.rect.height()<=e.rect.width()*1.6)return e;
-      return null;
+      if((!home()&&!library()) || editors!=0 || has("对话框"))return null;
+      Entry title=named(home()?"飞牛音乐":"音乐库"),found=null;
+      if(title==null || title.rect.top>height*.24f)return null;
+      for(Entry e:items){
+        Rect r=e.rect;
+        if(!e.tap() || e.edit || !(e.label.isEmpty() || e.label.equals("搜索")) || r.centerX()<width*.86f || r.right>width || r.top<0
+            || r.width()<=0 || r.width()>width*.17f || r.height()>r.width()*1.25f || r.height()<r.width()*.8f
+            || Math.abs(r.centerY()-title.rect.centerY())>title.rect.height()/3)continue;
+        if(found!=null)return null;
+        found=e;
+      }
+      return found;
     }
     String key(){
       StringBuilder s=new StringBuilder();
@@ -111,6 +120,8 @@ final class MusicSurface {
       boolean edit=(flags & 16)!=0;
       String label=edit?"":Objects.toString(read(node,"label"),"").trim();
       int actions=(Integer)read(node,"actions");
+      // Keep unlabeled scroll containers even when they are not tappable.
+      if(!edit && label.isEmpty() && (actions & (1|12|48))==0)continue;
       Entry e=new Entry((Integer)row.getKey(),actions,label,new Rect(r),edit);
       e.selected=(flags & 4L)!=0; // Flutter SemanticsFlag.isSelected
       if(edit){p.editors++;p.editor=e;}

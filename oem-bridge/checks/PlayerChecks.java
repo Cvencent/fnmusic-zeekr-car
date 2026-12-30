@@ -2,7 +2,7 @@ package com.cvencent.fnmusic.zeekr.oem;
 
 import android.graphics.Bitmap;
 import android.graphics.Color;
-import android.graphics.Rect;
+import android.view.InputDevice;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 /** Run after DriveChecks has bound its two-song test session on a landscape AVD. */
 final class PlayerChecks {
@@ -26,8 +27,28 @@ final class PlayerChecks {
         && d.glass.stage!=null && d.glass.fallback!=null);
     cycle(t,d,"split");
     cycle(t,d,"split-repeat");
-    main(t,()->require(d.expand.performClick(),"expand"));
-    t.expect("full width",()->d.full && d.getWidth()==d.root.getWidth() && d.tabs[0].getWidth()>0);
+    // Touch immediately after the first full-width draw, during the entry animation.
+    toggle(t,d,true,Spot.CENTER);
+    toggle(t,d,false,Spot.CENTER);
+    for(Spot spot:Spot.values()){
+      toggle(t,d,true,Spot.CENTER);
+      tap(t,d,1,spot);
+      tap(t,d,2,spot);
+      tap(t,d,0,spot);
+      toggle(t,d,false,spot);
+    }
+    main(t,()->{
+      View window=d.host.getWindow().getDecorView();int[] pos=new int[2];d.tabs[1].getLocationInWindow(pos);
+      float x=pos[0]+d.tabs[1].getWidth()/2f,y=pos[1]+d.tabs[1].getHeight()/2f;
+      for(int action:new int[]{MotionEvent.ACTION_CANCEL,MotionEvent.ACTION_MOVE}){
+        long now=SystemClock.uptimeMillis();touch(window,now,MotionEvent.ACTION_DOWN,x,y,"cancel");
+        touch(window,now,action,x+d.tabs[1].getWidth(),y,"cancel");
+        if(action==MotionEvent.ACTION_MOVE)touch(window,now,MotionEvent.ACTION_UP,x,y,"return after drag");
+        require(d.page==0 && !d.tabs[1].isPressed(),"cancel/drag triggered action");
+      }
+    });
+    t.result.append("window taps: first-frame return, all tabs and return at center and four edges with drift, cancel and drag OK\n");
+    toggle(t,d,true,Spot.CENTER);
     cycle(t,d,"full");
     t.shot("tabs-player");
     tap(t,d,1);t.shot("tabs-lyrics");
@@ -66,45 +87,136 @@ final class PlayerChecks {
       t.result.append("stage red/blue=").append(Integer.toHexString(warm)).append('/')
           .append(Integer.toHexString(cool)).append(" black, white, absent and rapid changes OK\n");
     } finally {paint(t,d,(Bitmap)null);}
+    coversAndLyrics(t,d);
+  }
+  private static void coversAndLyrics(DriveChecks t,Deck d)throws Exception{
+    Bitmap icon;
+    try(java.io.InputStream in=d.b.ctx.getAssets().open("flutter_assets/packages/trim_music/assets/images/player/player_empty_icon.png")){
+      icon=android.graphics.BitmapFactory.decodeStream(in);
+    }
+    Bitmap thumb=Bitmap.createScaledBitmap(t.art,100,100,true);
+    Bitmap large=Bitmap.createScaledBitmap(t.art,320,320,true);
+    StringBuilder lrc=new StringBuilder();
+    for(int i=0;i<40;i++)lrc.append(String.format(java.util.Locale.ROOT,"[%02d:%02d.000]行程记录  %02d\n",i/30,i*2%60,i+1));
+    android.support.v4.media.MediaMetadataCompat.Builder base=new android.support.v4.media.MediaMetadataCompat.Builder()
+        .putString("android.media.metadata.MEDIA_ID","check-cover").putString("android.media.metadata.TITLE","沿岸")
+        .putString("android.media.metadata.ARTIST","旅人").putString("artworkCacheKey","stable")
+        .putLong("android.media.metadata.DURATION",80000).putBitmap("android.media.metadata.ALBUM_ART",icon);
+    NativeLyrics.preserve(base,"fullLyrics",java.util.Collections.singletonMap("content",lrc.toString()));
+    // Earlier timing loops can run longer than the 80 s test track. Pin this independent test to its middle.
+    main(t,()->t.state(false));
+    t.expect("fixed mid-track position",()->!d.b.playing() && d.b.position()==42000);
+    main(t,()->{
+      d.cockpit.listCovers.put(Cockpit.coverKey("沿岸","旅人"),thumb);
+      require(d.cockpit.matchedCover("沿岸","同名歌手")==null,"cross-artist cover");
+      d.b.metadata(base.build());d.change(1);
+    });
+    d.b.io.submit(()->{}).get(10,TimeUnit.SECONDS);
+    t.expect("row survives stock note, structured timeline and future rows",()->d.b.art==thumb && d.b.lines.size()==40 && d.lastLine>2 && d.lyricList.getChildCount()>=3);
+    t.shot("timeline226");
+    main(t,()->{
+      ListView lv=d.lyricList;int j=d.lastLine-lv.getFirstVisiblePosition();
+      require(j>0 && j+1<lv.getChildCount(),"missing surrounding lyrics");
+      TextView v=(TextView)lv.getChildAt(j);
+      require(v.getTextSize()>1.25f*((TextView)lv.getChildAt(j-1)).getTextSize(),"current lyric not emphasized");
+      require(Math.abs(v.getTop()+v.getBottom()+v.getPaddingTop()-v.getPaddingBottom()-lv.getHeight())<=d.dp(8),"lyric not centered");
+      d.b.metadata(base.putBitmap("android.media.metadata.ALBUM_ART",large).build());
+    });
+    t.expect("same-key high resolution upgrade",()->d.b.art==large && d.currentArt==large);
+    main(t,()->{
+      d.b.metadata(base.putBitmap("android.media.metadata.ALBUM_ART",icon).build());
+      d.b.metadata(new android.support.v4.media.MediaMetadataCompat.Builder().putString("android.media.metadata.TITLE","沿岸").putString("android.media.metadata.ARTIST","另一歌手").build());
+    });
+    d.b.io.submit(()->{}).get(10,TimeUnit.SECONDS);
+    main(t,()->require(d.b.art==null && d.b.lines.isEmpty(),"stale art or lyrics"));
   }
 
   private static void cycle(DriveChecks t,Deck d,String layout)throws Exception{
     long[] us=new long[24];
-    for(int i=0;i<us.length;i++)us[i]=tap(t,d,(i+1)%3);
+    for(int i=0;i<us.length;i++){
+      try {us[i]=tap(t,d,(i+1)%3);}
+      catch(Exception|AssertionError failure){
+        t.result.append(layout).append(" failed at tap ").append(i+1).append(" previous us=")
+            .append(Arrays.toString(Arrays.copyOf(us,i))).append('\n');
+        throw failure;
+      }
+    }
     t.result.append(layout).append(" UP to first target onDraw (us), lyrics/queue/player ").append(Arrays.toString(us));
     Arrays.sort(us);
     t.result.append(" median=").append((us[11]+us[12])/2).append(" p95=").append(us[22]).append(" max=").append(us[23]).append('\n');
   }
 
-  // Window traversal starts before GPU composition. Ignore pressed-state draws on the old page.
+  private enum Spot { CENTER, LEFT, RIGHT, TOP, BOTTOM }
+
   private static long tap(DriveChecks t,Deck d,int page)throws Exception{
+    return tap(t,d,page,Spot.CENTER);
+  }
+
+  private static long tap(DriveChecks t,Deck d,int page,Spot spot)throws Exception{
+    long us=press(t,d,d.tabs[page],spot,"tab "+page,()->d.page!=page,
+        ()->d.page==page && d.tabs[page].isSelected());
+    main(t,()->verifyPage(d,page));
+    return us;
+  }
+
+  private static void toggle(DriveChecks t,Deck d,boolean full,Spot spot)throws Exception{
+    press(t,d,d.expand,spot,full?"expand":"return",()->d.full!=full,
+        ()->d.full==full && d.tabs[0].isShown() && d.tabs[0].getWidth()>0 && d.getWidth()>0
+            && (full?d.getWidth()==d.root.getWidth():d.getWidth()<d.root.getWidth()));
+  }
+
+  // Window traversal starts before GPU composition. Ignore pressed-state draws on the old page.
+  private static long press(DriveChecks t,Deck d,View target,Spot spot,String name,
+      BooleanSupplier before,BooleanSupplier after)throws Exception{
+    String label=name+" "+spot;
     CountDownLatch drawn=new CountDownLatch(1);
     long[] times=new long[2];
+    java.util.concurrent.atomic.AtomicInteger draws=new java.util.concurrent.atomic.AtomicInteger();
+    String[] location={""};
     ViewTreeObserver.OnDrawListener listener=()->{
-      if(times[1]==0 && d.page==page && d.tabs[page].isSelected()){
+      draws.incrementAndGet();
+      if(times[1]==0 && after.getAsBoolean()){
         times[1]=System.nanoTime();drawn.countDown();
       }
     };
     try {
       main(t,()->{
-        Rect hit=new Rect();
-        require(d.page!=page && d.tabs[page].getLocalVisibleRect(hit),"unreachable tab "+page);
-        d.offsetDescendantRectToMyCoords(d.tabs[page],hit);
+        int w=target.getWidth(),h=target.getHeight();
+        require(before.getAsBoolean() && target.isShown() && w>2 && h>2,"unreachable "+label);
+        int[] pos=new int[2];target.getLocationInWindow(pos);
+        float x=pos[0]+(spot==Spot.LEFT?1:spot==Spot.RIGHT?w-1:w/2f);
+        float y=pos[1]+(spot==Spot.TOP?1:spot==Spot.BOTTOM?h-1:h/2f);
+        View decor=d.host.getWindow().getDecorView();
+        android.graphics.Rect bounds=new android.graphics.Rect();
+        target.getGlobalVisibleRect(bounds);
+        location[0]=label+" at "+x+","+y+" visible="+bounds.toShortString()+" focus="+d.host.hasWindowFocus()
+            +" root="+d.root.getWidth()+"x"+d.root.getHeight()+" from="+d.page;
         long down=SystemClock.uptimeMillis();
-        touch(d,down,MotionEvent.ACTION_DOWN,hit);
+        touch(decor,down,MotionEvent.ACTION_DOWN,x,y,label);
+        require(target.isPressed(),"DOWN missed "+location[0]);
+        if(spot!=Spot.CENTER){
+          // Drift along the edge, staying one pixel inside the original layout bounds.
+          float drift=2*target.getResources().getDisplayMetrics().density;
+          if(spot==Spot.LEFT || spot==Spot.RIGHT)y+=drift;else x+=drift;
+          touch(decor,down,MotionEvent.ACTION_MOVE,x,y,label);
+        }
         d.getViewTreeObserver().addOnDrawListener(listener);
         times[0]=System.nanoTime();
-        touch(d,down,MotionEvent.ACTION_UP,hit);
+        touch(decor,down,MotionEvent.ACTION_UP,x,y,label);
+        // Tabs switch synchronously. Expand/return needs the next layout to resize the pane.
+        if(target!=d.expand && !after.getAsBoolean())
+          throw new AssertionError("UP did not select "+location[0]+" page="+d.page);
       });
-      require(drawn.await(3,TimeUnit.SECONDS),"no target draw for tab "+page);
-      main(t,()->verifyPage(d,page));
+      if(!drawn.await(3,TimeUnit.SECONDS))
+        throw new AssertionError("no target draw for "+location[0]+" window draws="+draws.get());
       return (times[1]-times[0])/1000;
     } finally {main(t,()->d.getViewTreeObserver().removeOnDrawListener(listener));}
   }
 
-  private static void touch(Deck d,long down,int action,Rect hit){
-    MotionEvent e=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,hit.exactCenterX(),hit.exactCenterY(),0);
-    try {require(d.dispatchTouchEvent(e),"unhandled tab touch "+action);} finally {e.recycle();}
+  private static void touch(View decor,long down,int action,float x,float y,String label){
+    MotionEvent e=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,y,0);
+    e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+    try {require(decor.dispatchTouchEvent(e),"unhandled "+label+" action "+action+" at "+x+","+y);} finally {e.recycle();}
   }
 
   private static void verifyPage(Deck d,int page){

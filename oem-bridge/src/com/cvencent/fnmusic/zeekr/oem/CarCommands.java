@@ -55,7 +55,11 @@ final class CarCommands {
       },error->finish.accept(false,error));
       return;
     }
-    if(op==0x2000001 || op==0x2000004 || op==0x2000008 || op==0x4001000){
+    if(op==0x2000004 || op==0x2000008){b.health.skip(op==0x2000004,done);return;}
+    // A second Play joins the in-flight request. Do not supersede its source
+    // grant or clear its spinner. Still wait for actual playback to confirm it.
+    if(op==0x2000001 && b.startPending()){execute(op,q,id,done);return;}
+    if(op==0x2000001 || op==0x4001000){
       if(op==0x4001000 && (!b.can(ACTION_SEEK_TO) || b.length<=0)){
         done.accept(false,"当前歌曲不支持重播");return;
       }
@@ -77,15 +81,12 @@ final class CarCommands {
           done.accept(!reply.isEmpty(),reply.isEmpty()?"暂未收到歌曲信息":(op==0x10000001?"这首歌叫":"歌手是")+reply);return;
         case 0x2000001:
           if(!b.playCurrentOrRecent()){done.accept(false,"请在飞牛首页选择歌曲");return;}
-          confirmed=()->b.playing() && (!firstPlay || (!b.title.isEmpty() && b.position()>0));message="正在播放";break;
+          confirmed=()->!b.loading() && b.playing() && (!firstPlay || (!b.title.isEmpty() && b.position()>0));message="正在播放";break;
         case 0x2000002: case 0x2002000:
           boolean stop=op==0x2002000 && b.can(ACTION_STOP);
           if(stop){b.pauseRequested();b.controls.stop();}else b.pausePlayback();
           confirmed=()->b.state!=null && (b.state.getState()==STATE_PAUSED || b.state.getState()==STATE_STOPPED);
           message=stop?"已停止播放":"已暂停";break;
-        case 0x2000004: case 0x2000008:
-          if(op==0x2000004)b.controls.skipToNext();else b.controls.skipToPrevious();
-          confirmed=()->!b.id.isEmpty() && !id.equals(b.id);message="已切歌";break;
         case 0x4001000: case 0x4002000: case 0x4004000: case 0x4020000:
           if(!b.can(ACTION_SEEK_TO) || b.length<=0){done.accept(false,"当前歌曲不支持调整进度");return;}
           String seconds=q.optString("mediaCtrl","");
@@ -125,7 +126,7 @@ final class CarCommands {
       // The first HLS request also loads the track and creates the decoder.
       // Dispatch immediately. Only the asynchronous confirmation gets extra time.
       int generation=b.playGeneration();
-      long until=SystemClock.elapsedRealtime()+(firstPlay?20000:op==-2 || op==0x2000004 || op==0x2000008 ? 12000 : 5000);
+      long until=SystemClock.elapsedRealtime()+(firstPlay?20000:op==-2 ? 12000 : 5000);
       b.main.postDelayed(new Runnable(){public void run(){
         if(b.controls==null){done.accept(false,"播放服务已停止");return;}
         if(firstPlay && generation!=b.playGeneration()){done.accept(false,"播放请求已取消");return;}

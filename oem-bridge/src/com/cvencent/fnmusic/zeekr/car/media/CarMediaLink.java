@@ -171,7 +171,9 @@ public final class CarMediaLink implements AutoCloseable {
   public String cardReport(){
     Link active=link;
     if(active==null || !active.current() || !active.ready)return "";
-    return "\n本次连接  卡片已接收 "+active.pushes+" 次  主动查询 "+active.pulls.get()+" 次  读歌词 "+active.lyricReads.get()+" 次";
+    return "\n"+ownership+" · 接收卡片 "+active.pushes+" · 主动查询 "+active.pulls.get()
+        +"\n中心读取 "+active.centerReads.get()+" · 系统转读 "+active.systemReads.get()
+        +" · 拒绝 "+active.denied.get()+" · 读歌词 "+active.lyricReads.get()+"（非空 "+active.nonemptyReads.get()+"）";
   }
   // Only explicit player starts may reassert a grant made before audio was ready.
   public void playingSoon(){
@@ -190,7 +192,8 @@ public final class CarMediaLink implements AutoCloseable {
     final Uri cover;
     long activeId=-1,actions;
     int mode;
-    boolean canFavorite,favorite,canMode;
+    boolean canFavorite,favorite,canMode,live;
+    public Info liveLyrics(boolean value){live=value;return this;}
     String translation="";
     public Info session(long active,long allowed,int playMode,boolean modes,boolean likes,boolean liked,String translated){
       activeId=active;actions=allowed;mode=playMode;canMode=modes;canFavorite=likes;favorite=liked;
@@ -287,8 +290,12 @@ public final class CarMediaLink implements AutoCloseable {
 
         @Override
         public void onBindingDied(ComponentName name) {
-          link = null;
-          status("媒体服务已更新 · 请重新打开应用");
+          link=null;
+          if(closed)return;
+          if(bound){try{ctx.unbindService(this);}catch(RuntimeException ignored){}bound=false;}
+          ownership="媒体服务已更新 · 等待重新连接";
+          status(ownership);
+          main.postDelayed(()->{if(!closed && !bound && link==null)connectSystem();},500);
         }
 
         @Override
@@ -307,6 +314,7 @@ public final class CarMediaLink implements AutoCloseable {
 
   void attach(int serviceUid, IBinder binder) {
     centerUid = serviceUid;
+    ownership="尚未申请飞牛音源";
     Link next = new Link(binder);
     link = next;
     worker.post(next::register);
@@ -396,8 +404,9 @@ public final class CarMediaLink implements AutoCloseable {
         }
         if(active.checkOnPlayback){
           active.checkOnPlayback=false;
-          active.verifyOwner(active.claimSerial,active.claimGeneration,false);
-          if(active.lost || !active.claimed || generation!=cancelGeneration)return;
+          int serial=active.claimSerial;
+          active.verifyOwner(serial,active.claimGeneration,false);
+          if(active.claimSerial!=serial || active.lost || !active.claimed || generation!=cancelGeneration)return;
         }
         active.restoreCard();return;
       }
@@ -448,6 +457,32 @@ public final class CarMediaLink implements AutoCloseable {
     void fill(Parcel p);
   }
 
+  // A transferred PlaybackInfo handle is never a client, token or queue capability.
+  static boolean displayField(int field){
+    switch(field){
+      case 2:case 3:case 4:case 7:case 9:case 11:case 12:case 25:case 27:case 42:return true;
+      default:return false;
+    }
+  }
+  static boolean displayApp(int uid,ApplicationInfo app,String home){
+    return app!=null && uid==app.uid && app.enabled && app.packageName!=null
+        && (app.flags & (ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0
+        && ("com.android.systemui".equals(app.packageName) || app.packageName.equals(home));
+  }
+  private boolean trustedDisplay(int uid){
+    PackageManager pm=ctx.getPackageManager();
+    try{
+      String[] names=pm.getPackagesForUid(uid);
+      if(names==null || names.length!=1)return false;
+      ApplicationInfo app=pm.getApplicationInfo(names[0],0);
+      if(displayApp(uid,app,null))return true;
+      ResolveInfo home=pm.resolveActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+          PackageManager.MATCH_DEFAULT_ONLY);
+      return home!=null && home.activityInfo!=null && !"android".equals(home.activityInfo.packageName)
+          && displayApp(uid,app,home.activityInfo.packageName);
+    }catch(PackageManager.NameNotFoundException | RuntimeException unavailable){return false;}
+  }
+
   private final class Link {
     final IBinder router;
     volatile IBinder token, media;
@@ -457,7 +492,11 @@ public final class CarMediaLink implements AutoCloseable {
     volatile boolean lost;
     volatile long lastRequest;
     boolean checkOnPlayback;
-    volatile long lastRead;
+    volatile boolean sendingSource;
+    final java.util.concurrent.atomic.AtomicInteger centerReads=new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger systemReads=new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger denied=new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger nonemptyReads=new java.util.concurrent.atomic.AtomicInteger();
     // The car keeps this handle across title, lyrics and progress queries.
     // The callback still checks both the connection and caller on every read.
     final IBinder playbackInfo=callback(MEDIA+"IMusicPlaybackInfo",this::readInfo);
@@ -469,16 +508,26 @@ public final class CarMediaLink implements AutoCloseable {
     CarQueue lastCardQueue;
     // Only the worker touches this flag. Repeated progress must not move the deadline.
     private boolean lyricPending;
-    private final Runnable lyricFallback=()->{
+    private long nextLiveSnapshot;
+    private final Runnable lyricFallback=this::flushLyrics;
+    private void flushLyrics(){
       lyricPending=false;
       if(!current() || !ready || lost || !claimed || !sent)return;
       Info data=latest,read=lastLyricRead;
       if(!data.sameTrackFields(lastCard) || lastCardQueue!=queue || data.lrc.equals(lastCard.lrc))return;
-      // Progress-driven dashboards already pulled the new line. Older cards
-      // cache a snapshot and need one explicit notification for that line.
-      if(read!=null && read.id.equals(data.id) && read.lrc.equals(data.lrc))lastCard=data;
-      else publish(false,true);
-    };
+      // A dashboard pull does not refresh a second, snapshot-only lyrics window.
+      // Keep a stable binder and coalesce live updates even in mixed-reader mode.
+      boolean pulled=read!=null && read.id.equals(data.id) && read.lrc.equals(data.lrc);
+      if(pulled && !data.live)lastCard=data;
+      else if(data.live && SystemClock.elapsedRealtime()<nextLiveSnapshot){
+        // Snapshot-only consumers still get the latest accumulated timeline.
+        lyricPending=worker.postDelayed(lyricFallback,Math.max(1,nextLiveSnapshot-SystemClock.elapsedRealtime()));
+      }else{
+        // Coalesce bursts, but never leave a snapshot-only dashboard several lines behind.
+        nextLiveSnapshot=data.live?SystemClock.elapsedRealtime()+(pulled?2400:650):0;
+        publish(false,true);
+      }
+    }
     boolean refreshQueue;
     volatile int startGeneration;
     volatile long startUntil;
@@ -586,15 +635,23 @@ public final class CarMediaLink implements AutoCloseable {
           if (code < FIRST_CALL_TRANSACTION || code > LAST_CALL_TRANSACTION)
             return super.onTransact(code, in, out, flags);
           if (!current() || in.dataSize() > 262144) return false;
-          if(getCallingUid()!=centerUid){
-            EventLog.log("OEM","拒绝非媒体中心回调 "+code+" · UID "+getCallingUid()+" / "+centerUid);
-            return false;
+          int uid=getCallingUid();
+          boolean direct=uid==centerUid;
+          if(!direct && (this!=playbackInfo || !displayField(code) || out==null || (flags & IBinder.FLAG_ONEWAY)!=0
+              || !ready || lost || !claimed || !trustedDisplay(uid) || !current() || lost || !claimed)){
+            denied.incrementAndGet();return false;
           }
-          in.enforceInterface(descriptor);
           try {
-            return dispatch.accept(code, in, out);
+            in.enforceInterface(descriptor);
+            if(!direct && in.dataAvail()!=0){denied.incrementAndGet();return false;}
+            boolean handled=dispatch.accept(code, in, out);
+            if(this==playbackInfo){
+              if(handled)(direct?centerReads:systemReads).incrementAndGet();
+              else denied.incrementAndGet();
+            }
+            return handled;
           } catch (Exception e) {
-            EventLog.log("OEM", "忽略不匹配的媒体回调");
+            denied.incrementAndGet();
             return false;
           }
         }
@@ -630,7 +687,9 @@ public final class CarMediaLink implements AutoCloseable {
         data.writeInterfaceToken(MEDIA + "IMediaCenterSvc");
         data.writeStrongBinder(lease);
         body.fill(data);
-        if (!target.transact(code, data, reply, 0)) return false;
+        sendingSource=code==6 || code==9 || code==7;
+        try{if (!target.transact(code, data, reply, 0)) return false;}
+        finally{sendingSource=false;}
         reply.readException();
         return (code != 7 && code != 6 && code != 5) || reply.readInt() != 0;
       } finally {
@@ -792,6 +851,7 @@ public final class CarMediaLink implements AutoCloseable {
     }
     private boolean clockFailed;
     private int claimSerial;
+    private volatile boolean confirmedOwner;
     private volatile int claimGeneration;
     private boolean claim(boolean retry) {
       if(!current() || !ready || (retry && lost))return false;
@@ -803,16 +863,31 @@ public final class CarMediaLink implements AutoCloseable {
       // its live queue. A refusal or a source-loss callback still blocks both.
       // Refresh the fast-path timestamp only after both calls have succeeded.
       if(lost || !claimed){published=null;claimed=false;}
-      sent=false;lost=false;
+      sent=false;
+      if(!retry){lost=false;confirmedOwner=false;}
       try {
-        if(!send(6,p->{}) && !ownsSource())return declined(retry,generation,"媒体中心未授予音源 · 可重新选择飞牛");
+        boolean requestSource=!retry;
+        if(retry){
+          String actual=ownerName();
+          if(lost || !current() || generation!=cancelGeneration)return false;
+          if(ours(actual))confirmedOwner=true;
+          else if(actual!=null && !actual.isEmpty()){
+            if(confirmedOwner)return declined(true,generation,"系统已切换到其他音源");
+            requestSource=true;
+          }else if(!confirmedOwner && latest.playing && startGeneration==generation){
+            // Some firmware accepts the pre-play grant but has no owner query.
+            // This renewal consumes the explicit start, never a periodic clock.
+            requestSource=true;
+          }
+        }
+        if(requestSource && !send(6,p->{}) && !ownsSource())return declined(retry,generation,"媒体中心未授予音源 · 可重新选择飞牛");
         if(lost || !current() || generation!=cancelGeneration)return false;
         if(!send(9,p->p.writeInt(SOURCE)))return declined(retry,generation,"音源类型未确认");
         if(lost || !current() || generation!=cancelGeneration)return false;
         lastRequest=SystemClock.elapsedRealtime();claimed=true;refreshQueue=true;
         if(retry)startUntil=0;
-        ownership="等待车机确认当前音源";
-        EventLog.log("OEM",retry?"播放后再次提交切源":"已提交飞牛音源和类型");
+        ownership=confirmedOwner?"系统当前音源为飞牛":"等待车机确认当前音源";
+        EventLog.log("OEM",requestSource?"已提交飞牛音源和类型":"播放后刷新音源类型");
         worker.postDelayed(()->verifyOwner(serial,claimGeneration,retry),900);
         return true;
       }catch(Exception e){
@@ -822,6 +897,7 @@ public final class CarMediaLink implements AutoCloseable {
     private boolean declined(boolean retry,int generation,String reason){
       if(!current() || generation!=cancelGeneration)return false;
       lost=true;claimed=false;startUntil=0;
+      ownership=reason;
       if(retry)main.post(()->{
         if(!current() || !lost || generation!=cancelGeneration)return;
         if(sourceLost!=null)sourceLost.run();
@@ -833,9 +909,12 @@ public final class CarMediaLink implements AutoCloseable {
       if(!current() || !ready || lost || !claimed || serial!=claimSerial)return;
       String actual=ownerName();
       if(!current() || lost || serial!=claimSerial)return;
-      if(ours(actual)){ownership="系统当前音源为飞牛";return;}
+      if(ours(actual)){confirmedOwner=true;ownership="系统当前音源为飞牛";return;}
       if(actual==null || actual.isEmpty()){ownership="系统未返回当前音源";return;}
       ownership="系统仍显示其他音源";
+      if(confirmedOwner || retried){
+        declined(true,generation,"系统仍选中其他音源 · 可在更多中手动切换");return;
+      }
       // An accepted call may have been queued before FN started playing. Retry
       // once only for this live request, never after a focus-loss callback.
       if(!retried && generation==cancelGeneration && latest.playing && SystemClock.elapsedRealtime()-lastRequest<12000){
@@ -861,9 +940,16 @@ public final class CarMediaLink implements AutoCloseable {
       try {
         Info card=latest;
         CarQueue snapshot=queue;
+        if(lastCard==null || !card.id.equals(lastCard.id) || !card.live){
+          if(lyricPending && nextLiveSnapshot!=0){worker.removeCallbacks(lyricFallback);lyricPending=false;}
+          nextLiveSnapshot=0;
+        }
         if(sent && !refreshQueue && lastCardQueue==snapshot && card.sameTrackFields(lastCard)){
-          if(card.lrc.equals(lastCard.lrc)){publishQueue();clock();return;}
-          if(!flushLyrics && !lastCard.lrc.isEmpty() && !card.lrc.isEmpty()){
+          // A dashboard pull of live text does not refresh the system lyric
+          // window's cached copy. Notify it once when the full timeline arrives.
+          boolean fullArrived=lastCard.live && !card.live && !card.lrc.isEmpty();
+          if(!fullArrived && card.lrc.equals(lastCard.lrc)){publishQueue();clock();return;}
+          if(!fullArrived && !flushLyrics && !lastCard.lrc.isEmpty() && !card.lrc.isEmpty()){
             clock();
             if(!lyricPending)lyricPending=worker.postDelayed(lyricFallback,320);
             return;
@@ -886,9 +972,12 @@ public final class CarMediaLink implements AutoCloseable {
       // A trusted Play can arrive while the media token is still pending.
       // beforePlay handles its timeout and a later Pause cancels it.
       if(!current() || (!ready && action!=0x2000001 && action!=0x2000002 && action!=0x2002000) || commands==null)return false;
+      boolean skip=action==0x2000004 || action==0x2000008;
+      if(skip && lost)return false;
       if(action==0x2000001)EventLog.log("OEM",ready?"收到车机播放键":"注册中收到播放键");
       return main.post(()->{
         if(!current()){reply.accept(false,"播放会话已更换");return;}
+        if(skip && lost){reply.accept(false,"已切换到其他音源");return;}
         if(action==-2 && (lost || !claimed || !queue.listId.equals(q.optString("listId")))){reply.accept(false,"队列已更新");return;}
         commands.run(action,q,(ok,msg)->{if(current())reply.accept(ok,msg);});
       });
@@ -905,11 +994,20 @@ public final class CarMediaLink implements AutoCloseable {
         callback.transact(1,data,null,IBinder.FLAG_ONEWAY);
       }catch(Exception ignored){EventLog.log("OEM","小窗回执未确认");}finally{data.recycle();}
     }
+    private long lastSelection;
+    private synchronized boolean freshSelection(){
+      long now=SystemClock.elapsedRealtime();
+      if(sendingSource || pendingStart!=null)return false;
+      if(!lost && claimed && ((!latest.playing && (now-lastRequest<=600 || now<=startUntil))
+          || (lastSelection!=0 && now-lastSelection<=600)))return false;
+      lastSelection=now;
+      return true;
+    }
     boolean command(int op, Parcel data, Parcel reply) {
       if (op == 25) {
         String selected = data.readString();
         if (selected != null && !selected.isEmpty()) {
-          lost=!ours(selected);
+          lost=!ours(selected);confirmedOwner=!lost;
           ownership=lost?"系统已切换到其他音源":"系统当前音源为飞牛";
           worker.post(()->{
             if(!current() || !ready)return;
@@ -932,7 +1030,9 @@ public final class CarMediaLink implements AutoCloseable {
       if (reply == null) return false;
       if (op == 8) {
         boolean ok = data.readInt() == SOURCE && current();
-        if (ok) recover(true);
+        // Some centers echo source selection synchronously during 6/9/7.
+        // Acknowledge it without starting the previous song or posting another claim.
+        if(ok && freshSelection())recover(true);
         reply.writeNoException();
         reply.writeInt(ok ? 1 : 0);
         return true;
@@ -1025,10 +1125,7 @@ public final class CarMediaLink implements AutoCloseable {
         case 33:
         case 39:
         case 40:
-          if (field >= 39 && data.readInt() != 0) {
-            reply.writeInt(0);
-            break;
-          }
+          if(open==null){reply.writeInt(0);break;}
           reply.writeInt(1);
           open.writeToParcel(reply, 0);
           break;
@@ -1052,9 +1149,7 @@ public final class CarMediaLink implements AutoCloseable {
           break;
         case 12:
           lyricReads.incrementAndGet();reply.writeString(v.lrc);lastLyricRead=v;
-          if(lastRead==0 || SystemClock.elapsedRealtime()-lastRead>30000){
-            lastRead=SystemClock.elapsedRealtime();EventLog.log("OEM", "车机查询歌词，长度 " + v.lrc.length());
-          }
+          if(!v.lrc.isEmpty())nonemptyReads.incrementAndGet();
           break;
         case 16:
           reply.writeInt(v.cover == null ? 0 : 1);

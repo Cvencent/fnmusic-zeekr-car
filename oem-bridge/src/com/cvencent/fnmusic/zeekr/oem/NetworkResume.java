@@ -11,7 +11,10 @@ final class NetworkResume extends ConnectivityManager.NetworkCallback {
   final OemBridge bridge;
   final ConnectivityManager network;
   boolean registered,online,interrupted;
-  long lostAt;
+  private long lostAt,restoredAt;
+  private int generation;
+  private boolean checkingOwner;
+  private final Runnable expire=this::cancel;
   String track="";
   final Runnable retry=this::resume;
   NetworkResume(OemBridge b){
@@ -30,25 +33,52 @@ final class NetworkResume extends ConnectivityManager.NetworkCallback {
   public void onCapabilitiesChanged(Network n,NetworkCapabilities c){bridge.main.post(()->changed(validated()));}
   void changed(boolean up){
     if(!registered || online==up)return;
-    online=up;bridge.main.removeCallbacks(retry);
+    online=up;
     if(!up){
-      if(bridge.playing() && !bridge.id.isEmpty()){
-        track=bridge.id;lostAt=SystemClock.elapsedRealtime();interrupted=false;
+      cancel();
+      if(bridge.playing() && !bridge.id.isEmpty() && enabled()){
+        generation=bridge.playGeneration();track=bridge.id;lostAt=SystemClock.elapsedRealtime();
+        bridge.main.postDelayed(expire,600000);
       }
-    }else if(!track.isEmpty())bridge.main.postDelayed(retry,1500);
+    }else if(!track.isEmpty()){
+      // The decoder may report a failed segment after connectivity returns.
+      restoredAt=SystemClock.elapsedRealtime();
+      bridge.main.removeCallbacks(expire);
+      bridge.main.postDelayed(expire,15000);
+      if(interrupted)bridge.main.postDelayed(retry,1500);
+    }
   }
+  private boolean enabled(){return bridge.overlay.prefs.getBoolean("resumeNetwork",true);}
   void state(PlaybackStateCompat state){
     if(track.isEmpty())return;
     int s=state==null?STATE_NONE:state.getState();
-    if(s==STATE_ERROR)interrupted=true;
-    else if(s==STATE_PAUSED || s==STATE_STOPPED || s==STATE_NONE || (s==STATE_PLAYING && online))cancel();
+    if(!track.equals(bridge.id) || generation!=bridge.playGeneration()){cancel();return;}
+    if(s==STATE_ERROR){
+      if(online && !interrupted)bridge.main.postDelayed(retry,1500);
+      interrupted=true;
+    }else if(s==STATE_PLAYING && !online)interrupted=false;
+    else if(s!=STATE_BUFFERING && s!=STATE_CONNECTING)cancel();
   }
-  void cancel(){bridge.main.removeCallbacks(retry);track="";interrupted=false;}
+  void cancel(){
+    bridge.main.removeCallbacks(expire);bridge.main.removeCallbacks(retry);
+    track="";interrupted=false;checkingOwner=false;
+  }
+  private boolean eligible(){
+    long now=SystemClock.elapsedRealtime();
+    return registered && online && interrupted && !track.isEmpty() && track.equals(bridge.id)
+        && generation==bridge.playGeneration() && now-lostAt<=600000 && now-restoredAt<=15000
+        && bridge.controls!=null && bridge.can(ACTION_PLAY) && bridge.state.getState()==STATE_ERROR && enabled();
+  }
   void resume(){
-    boolean eligible=registered && online && interrupted && !track.isEmpty() && track.equals(bridge.id)
-        && SystemClock.elapsedRealtime()-lostAt<=600000 && bridge.can(ACTION_PLAY) && bridge.state.getState()==STATE_ERROR
-        && bridge.overlay.prefs.getBoolean("resumeNetwork",true);
-    cancel();if(eligible)bridge.resumeOwner(this);
+    if(checkingOwner)return;
+    if(!eligible()){cancel();return;}
+    checkingOwner=true;
+    bridge.resumeOwner(this);
+  }
+  // Called only inside ifOwner after the latest controller state has been read.
+  boolean consume(){
+    if(!checkingOwner)return false;
+    boolean allowed=eligible();cancel();return allowed;
   }
   void close(){
     cancel();if(!registered)return;registered=false;

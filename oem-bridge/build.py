@@ -108,6 +108,16 @@ def main():
     assemble(unsigned, bridge_dex, bt, props, out)
 
 
+def dex_classes(bt, classes, output, minimum):
+    # Keep the d8.bat command below cmd.exe's 8191-character limit. Each
+    # compilation unit gets its own input archive, isolated from host and tests.
+    archive = output / 'input.jar'
+    with zipfile.ZipFile(archive, 'w') as jar:
+        for item in sorted(classes.rglob('*.class')):
+            jar.write(item, item.relative_to(classes).as_posix())
+    run([bt / 'd8.bat', '--min-api', str(minimum), '--output', output, archive])
+
+
 def compile_bridge(work, sdk, bt, props, media_aar, core_aar, checks):
     # Compile the self-contained bridge dex (support-v4 compat classes are supplied by the host APK).
     classes = work / "classes"
@@ -126,8 +136,7 @@ def compile_bridge(work, sdk, bt, props, media_aar, core_aar, checks):
     sources.extend(str(shared / name) for name in ('fnos/LrcParser.java', 'fnos/Track.java', 'playback/VoiceQuery.java'))
     classpath = os.pathsep.join([str(sdk / "platforms/android-35/android.jar")] + [str(j) for j in jars])
     run(["javac", "--release", "8", "-encoding", "UTF-8", "-cp", classpath, "-d", classes] + sources)
-    run([bt / "d8.bat", "--min-api", "24", "--output", dexout]
-        + sorted(str(p) for p in classes.rglob("*.class")))
+    dex_classes(bt, classes, dexout, 24)
     bridge_dex = dexout / "classes.dex"
     # Compile tests against these classes before the lengthy host rebuild.
     if checks:
@@ -157,8 +166,13 @@ def build_shell(work, apktool, official):
     # Draw Android controls while the Flutter surface is warming up on cold start.
     delegate = decoded / 'smali_classes2/io/flutter/embedding/android/FlutterActivityAndFragmentDelegate.smali'
     patch(delegate, '    invoke-direct {p0, p1}, Lio/flutter/embedding/android/FlutterActivityAndFragmentDelegate;->delayFirstAndroidViewDraw(Lio/flutter/embedding/android/FlutterView;)V', '    nop    # draw the native pane immediately')
-    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113023')
-    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.5')
+    patch(decoded / 'apktool.yml', '  versionCode: 113016', '  versionCode: 113024')
+    patch(decoded / 'apktool.yml', '  versionName: 1.1.3', '  versionName: 1.1.3-drive.2.2.6')
+    # Only Flutter's CLICK branch. Keep Android feedback for the actual touch and
+    # the original Flutter sound whenever the user operates the stock UI directly.
+    platform = decoded / 'smali_classes2/io/flutter/plugin/platform/PlatformPlugin.smali'
+    patch(platform, '    invoke-virtual {p1, v0}, Landroid/view/View;->playSoundEffect(I)V',
+          '    invoke-static {p1, v0}, Lcom/cvencent/fnmusic/zeekr/oem/OemBridge;->flutterClick(Landroid/view/View;I)V')
     app_smali = decoded / "smali_classes2/com/trim/music/App.smali"
     patch(
         app_smali,
@@ -183,6 +197,11 @@ def build_shell(work, apktool, official):
         "    invoke-static {p0}, Lcom/cvencent/fnmusic/zeekr/oem/OemBridge;->onAudioService(Ljava/lang/Object;)V",
     )
 
+    # The stock Android mapper ignores structured extras. Preserve only a timed
+    # lyric payload for the same item, leaving all scalar mappings intact.
+    nested = '    .line 237\n    :cond_12\n    instance-of v7, v6, Ljava/lang/Double;'
+    patch(audio_smali, nested, nested.replace('    instance-of',
+          '    invoke-static {v10, v5, v6}, Lcom/cvencent/fnmusic/zeekr/oem/NativeLyrics;->preserve(Landroid/support/v4/media/MediaMetadataCompat$Builder;Ljava/lang/String;Ljava/lang/Object;)V\n    instance-of'))
     built = '    .line 182\n    move-result-object v0\n\n    .line 183\n    return-object v0'
     patch(audio_smali, built, built.replace('    return-object v0',
         '    invoke-static {v0}, Lcom/cvencent/fnmusic/zeekr/oem/OemBridge;->quiet(Landroid/app/Notification;)V\n    return-object v0'))
@@ -207,7 +226,17 @@ def build_shell(work, apktool, official):
         if screen == 'MainActivity':
             if '.method public onBackPressed()V' in body:
                 raise SystemExit('Unexpected host back implementation')
+            if '.method public dispatchTouchEvent(' in body:
+                raise SystemExit('Unexpected host touch implementation')
             body += '''
+.method public dispatchTouchEvent(Landroid/view/MotionEvent;)Z
+    .locals 1
+    invoke-static {p0, p1}, Lcom/cvencent/fnmusic/zeekr/oem/OriginalControls;->observe(Landroid/app/Activity;Landroid/view/MotionEvent;)V
+    invoke-super {p0, p1}, Lcom/trim/trim_base_plugin/orientation/OrientationFlutterActivity;->dispatchTouchEvent(Landroid/view/MotionEvent;)Z
+    move-result v0
+    return v0
+.end method
+
 .method public onBackPressed()V
     .locals 1
     invoke-static {p0}, Lcom/cvencent/fnmusic/zeekr/oem/OemBridge;->back(Landroid/app/Activity;)Z
@@ -222,7 +251,10 @@ def build_shell(work, apktool, official):
         activity.write_text(body, encoding='utf-8')
         name = 'android:name="com.trim.music.' + screen + '"'
         text = text.replace(name, name + ' android:screenOrientation="sensorLandscape"', 1)
-    text = text.replace('<queries>', '<queries>\n        <package android:name="com.zeekr.mediacenter"/>', 1)
+    text = text.replace('<queries>', '<queries>\n        <package android:name="com.zeekr.mediacenter"/>'
+                        '\n        <package android:name="com.android.systemui"/>'
+                        '\n        <intent><action android:name="android.intent.action.MAIN"/>'
+                        '<category android:name="android.intent.category.HOME"/></intent>', 1)
     text = text.replace('</application>', '<activity android:exported="false" android:screenOrientation="sensorLandscape" android:theme="@android:style/Theme.Translucent.NoTitleBar" android:name="com.cvencent.fnmusic.zeekr.oem.Picker"/>\n    </application>', 1)
     voice = ('<activity android:name="com.cvencent.fnmusic.zeekr.oem.OemBridge$VoiceEntry" '
              'android:theme="@android:style/Theme.NoDisplay" android:exported="true" android:noHistory="true" '
@@ -274,7 +306,7 @@ def build_checks(work, sdk, bt, props, classpath, classes):
         test_classes.mkdir(exist_ok=True)
         android = sdk / 'platforms/android-35/android.jar'
         run(['javac', '--release', '8', '-encoding', 'UTF-8', '-cp', classpath + os.pathsep + str(classes), '-d', test_classes] + sorted(str(p) for p in (ROOT / 'checks').glob('*.java')))
-        run([bt / 'd8.bat', '--min-api', '26', '--output', checks] + sorted(str(p) for p in test_classes.rglob('*.class')))
+        dex_classes(bt, test_classes, checks, 26)
         test = checks / 'test.apk'
         run([bt / 'aapt2.exe', 'link', '-I', android, '--manifest', ROOT / 'checks/AndroidManifest.xml', '-o', test])
         with zipfile.ZipFile(test, 'a') as z:

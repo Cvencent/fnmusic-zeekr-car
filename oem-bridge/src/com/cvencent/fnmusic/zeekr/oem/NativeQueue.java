@@ -17,7 +17,9 @@ final class NativeQueue {
   private static final Pattern HEADER=Pattern.compile("^(列表循环|单曲循环|随机播放|顺序播放)\\s*·\\s*([1-9][0-9]{0,6})$");
   final OemBridge b;
   int mode=-1;
-  private long sequence=1L<<32;
+  // Do not recycle local selection keys on a media-session reconnect.
+  private static long sequence=1L<<32;
+  private Visit visit;
   private List<String> labels=Collections.emptyList();
   private List<QueueItem> nativeRows=Collections.emptyList();
   private Job job;
@@ -43,17 +45,18 @@ final class NativeQueue {
     return found;
   }
   void invalidate(){
-    dirty=true;mode=-1;
+    visit=null;dirty=true;mode=-1;
     labels=Collections.emptyList();nativeRows=Collections.emptyList();
     b.showQueue(b.sessionQueue);
   }
   void changed(){
+    visit=null;
     if(usingRows() && currentId()<0)invalidate();
     if(dirty && !b.title.isEmpty())schedule();
   }
   final Runnable scan=this::scanIfReady;
   void scanIfReady(){
-    if(dirty && !busy() && ready() && !b.voiceBusy() && !b.title.isEmpty() && b.sessionQueue.size()<=1 &&
+    if(dirty && !busy() && ready() && !b.screen.originalWide() && !b.voiceBusy() && !b.title.isEmpty() && b.sessionQueue.size()<=1 &&
         b.screen.cockpit.pendingPlay.isEmpty() && (b.screen.full || b.screen.cockpit.mode!=Cockpit.SEARCH))start(READ,null,(ok,msg)->{});
   }
   void schedule(){b.main.removeCallbacks(scan);b.main.postDelayed(scan,600);}
@@ -66,13 +69,19 @@ final class NativeQueue {
     scanIfReady();
     return dirty && !busy();
   }
-  void cancel(){b.main.removeCallbacks(scan);if(job!=null)job.abort=true;}
+  void cancel(){visit=null;b.main.removeCallbacks(scan);if(job!=null)job.abort=true;}
   void cancelSelection(){if(job!=null && job.song!=null)job.abort=true;}
   void start(int target,QueueItem song,BiConsumer<Boolean,String> reply){
     if(busy() || !ready() || b.title.isEmpty()){
       reply.accept(false,busy()?"队列正在同步，请稍后再试":"请在飞牛音乐前台操作");return;
     }
-    b.main.removeCallbacks(scan);
+    if(b.screen.originalWide() && target==READ && song==null){
+      reply.accept(false,"请打开飞牛播放队列");return;
+    }
+    if(song!=null && (!usingRows() || !nativeRows.contains(song) || currentId()<0)){
+      reply.accept(false,"队列已更新，请重新选择");return;
+    }
+    visit=null;b.main.removeCallbacks(scan);
     job=new Job(target,song,reply);
     if(song==null)job.begin();
     else {
@@ -102,8 +111,128 @@ final class NativeQueue {
   }
   private static Entry header(Page p){
     if(!p.has("清空") || !p.has("关闭") || !p.has("对话框"))return null;
-    for(Entry e:p.items)if(e.tap() && HEADER.matcher(e.label).matches())return e;
-    return null;
+    Entry found=null;int dialogs=0,closes=0,clears=0;
+    for(Entry e:p.items){
+      if(e.label.equals("对话框"))dialogs++;
+      if(e.label.equals("关闭"))closes++;
+      if(e.label.equals("清空"))clears++;
+      if(e.tap() && HEADER.matcher(e.label).matches()){
+        if(found!=null)return null;
+        found=e;
+      }
+    }
+    return dialogs==1 && closes==1 && clears==1?found:null;
+  }
+  // Passive snapshots only. Flutter exposes neither a queue revision nor absolute row indices.
+  // Start at the top and require a contiguous suffix of the previous page on every advance.
+  private static final class Visit {
+    final List<?> identity;
+    final List<Entry> seen=new ArrayList<>();
+    final Set<Integer> ids=new HashSet<>();
+    final Set<List<String>> songs=new HashSet<>();
+    int first;
+    float offset;
+    long last,completeAt,fastUntil;
+    Visit(List<?> identity){this.identity=identity;}
+    boolean append(List<Entry> rows,float position,int expected,boolean end){
+      int start=first;
+      if(!seen.isEmpty()){
+        // Flutter's overscroll stretch can reveal an extra clipped row at the
+        // top while settling at the same end offset. Only accept an already
+        // complete suffix, with every id and label checked again below.
+        if(end && seen.size()==expected && Math.abs(position-offset)<=1){
+          start=expected-rows.size();
+          if(start<0 || seen.get(start).id!=rows.get(0).id)return false;
+        }else if(position<offset)return false;
+        while(start<seen.size() && seen.get(start).id!=rows.get(0).id)start++;
+        if(start==seen.size() || start+rows.size()<seen.size())return false;
+      }
+      if(start+rows.size()>expected)return false;
+      for(int i=0;i<rows.size();i++){
+        Entry row=rows.get(i);
+        if(start+i<seen.size()){
+          Entry old=seen.get(start+i);
+          if(old.id!=row.id || !old.label.equals(row.label))return false;
+        }else{
+          if(!ids.add(row.id) || !songs.add(Arrays.asList(row.title(),row.sub())))return false;
+          seen.add(row);
+        }
+      }
+      if(start!=first || offset!=position)completeAt=0;
+      first=start;offset=position;return true;
+    }
+  }
+  // The normal wide-screen poll is 1.3 s apart. Request another host observation
+  // after its watch has rescheduled itself, only during a short scroll/settle window.
+  private final Runnable sample=this::sampleIfVisible;
+  private void sampleIfVisible(){
+    if(visit!=null && b.nativeQueue==this && ready() && b.screen.originalWide() && !busy() && !b.voiceBusy())
+      b.screen.cockpit.schedule(0);
+  }
+  void observeOpenSheet(Page p){
+    b.main.removeCallbacks(sample);
+    Entry h=header(p);
+    if(h==null || busy() || b.title.isEmpty() || b.sessionQueue.size()>1 || !ready() || !b.screen.originalWide()){
+      visit=null;return;
+    }
+    Matcher m=HEADER.matcher(h.label);if(!m.matches()){visit=null;return;}
+    int expected=Integer.parseInt(m.group(2)),actual=Arrays.asList(MODES).indexOf(m.group(1));
+    if(usingRows() && (expected!=labels.size() || actual!=mode || currentId()<0))invalidate();
+    if(expected>100 || p.songList==null || !Float.isFinite(p.listOffset) || !Float.isFinite(p.listEnd) ||
+        p.listEnd<0 || p.listOffset<0 || p.listOffset>p.listEnd+1){visit=null;return;}
+    long now=SystemClock.elapsedRealtime();
+    boolean top=p.listOffset<=1,end=p.listOffset>=p.listEnd-1;
+    // Flutter revises scrollExtentMax as the last child is laid out. Bind the
+    // visit to the actual sheet, list and track, even on a frame without rows.
+    List<?> identity=Arrays.asList(b.screen,b.id,b.title,b.artist,h.id,h.label,p.named("关闭").id,
+        p.named("清空").id,p.named("对话框").id,p.songList.id,p.width,p.height);
+    if(visit!=null && (!visit.identity.equals(identity) || now-visit.last>3000 || (top && visit.offset>1)))visit=null;
+    ArrayList<Entry> rows=new ArrayList<>();
+    ArrayList<String> visible=new ArrayList<>();
+    boolean missingTap=false;
+    for(Entry row:p.items)if(!row.edit && row.label.contains("\n") &&
+        p.songList.rect.contains(row.rect) && !row.rect.isEmpty()){
+      if(!row.tap()){missingTap=true;continue;}
+      if(row.title().isEmpty() || row.sub().isEmpty() ||
+          (!rows.isEmpty() && rows.get(rows.size()-1).rect.bottom>row.rect.top)){
+        visit=null;return;
+      }
+      rows.add(row);visible.add(row.label);
+    }
+    // Flutter can suppress all or some tap actions while dragging. A missing
+    // frame cannot extend the visit, confirm the end, or contribute any rows.
+    if(rows.isEmpty() || missingTap){
+      if(visit!=null){visit.completeAt=0;b.main.postDelayed(sample,160);}
+      return;
+    }
+    if(usingRows()){
+      int at=Collections.indexOfSubList(labels,visible);
+      if(at<0 || (top && at!=0) || (end && at+rows.size()!=expected))invalidate();
+    }
+    if(visit==null && top)visit=new Visit(identity);
+    if(visit==null)return;
+    if(visit.seen.isEmpty() || visit.offset!=p.listOffset)visit.fastUntil=now+1200;
+    visit.last=now;
+    if(!visit.append(rows,p.listOffset,expected,end)){visit=null;return;}
+    if(!end || visit.seen.size()!=expected){
+      visit.completeAt=0;
+      if(now<visit.fastUntil)b.main.postDelayed(sample,160);
+      return;
+    }
+    if(usingRows() && mode==actual && labels.size()==expected && !dirty){
+      int i=0;
+      while(i<expected && labels.get(i).equals(visit.seen.get(i).label))i++;
+      if(i==expected)return;
+    }
+    // Confirm a multi-page result on another poll at the same end position.
+    if(p.listEnd>1){
+      if(visit.completeAt==0)visit.completeAt=now;
+      if(now-visit.completeAt<100){b.main.postDelayed(sample,160);return;}
+    }
+    mode=actual;install(visit.seen);
+    // Unlike a queue job, a passive visit has no finish() to publish the new
+    // active item id. Do not wait for the next lyric or metadata callback.
+    if(usingRows())b.publish();
   }
   private void install(List<Entry> rows){
     List<String> names=new ArrayList<>();for(Entry e:rows)names.add(e.label);
@@ -125,7 +254,7 @@ final class NativeQueue {
     final String initial=b.id;
     long started,deadline;
     void begin(){
-      if(job!=this)return;
+      if(job!=this || started!=0)return;
       started=SystemClock.elapsedRealtime();deadline=started+9500;
       run();
     }
@@ -137,7 +266,9 @@ final class NativeQueue {
     final BiConsumer<Boolean,String> reply;
     final List<Entry> seen=new ArrayList<>();
     int target,previous=-1,taps,expected=-1,turns,closeId=-1;
-    boolean opened,closing,abort,success,selected,atStart;
+    boolean opened,closing,abort,success,selected,atStart,borrowed;
+    int borrowedHeader,borrowedList;
+    final int initialMode=mode;
     String message="未能读取飞牛播放队列";
     long closeBy,confirmBy;
     float previousOffset=Float.NaN,from=Float.NaN;
@@ -161,6 +292,7 @@ final class NativeQueue {
       reply.accept(ok,msg);
     }
     void close(Page p,boolean ok,String msg){
+      if(borrowed){finish(ok,msg);return;}
       success=ok;message=msg;
       Entry close=p.action("关闭");
       if(close!=null && close.id==closeId && header(p)!=null && c.surface.doAction(close,ACTION_CLICK)){
@@ -173,6 +305,19 @@ final class NativeQueue {
       try{
         Page p=c.surface.snapshot();long now=SystemClock.elapsedRealtime();
         Entry head=header(p);
+        // Selection may dismiss the sheet itself. Never replay the row or
+        // click a stale close button while waiting for playback confirmation.
+        if(selected && borrowed){
+          boolean playing=b.playing() && usingRows() && currentId()==song.getQueueId();
+          if(!playing && !abort && now<confirmBy){later(130);return;}
+          finish(playing && !abort,abort?"操作已取消":playing?"正在播放所选歌曲":"尚未确认所选歌曲");return;
+        }
+        if(selected && !closing){
+          if(head!=null){close(p,true,"");return;}
+          if(closeBy==0)closeBy=now+2200;
+          if((p.has("对话框") || p.items.isEmpty()) && now<closeBy){later(90);return;}
+          closing=true;
+        }
         if(closing){
           if((head!=null || p.has("对话框") || p.items.isEmpty() || (!selected && opener(p,b.title)==null)) && now<closeBy){later(90);return;}
           if(head!=null || p.has("对话框")){
@@ -185,7 +330,28 @@ final class NativeQueue {
           }
           finish(success && !abort,abort?"操作已取消":message);return;
         }
+        if(deck.originalWide()){
+          if(target==READ && song==null){finish(false,"已停止后台队列扫描");return;}
+          if(p.editors!=0 || b.voiceBusy() || !c.pendingPlay.isEmpty() || (head==null && p.has("对话框") && !opened)){
+            finish(false,"请先结束输入或关闭其他弹窗");return;
+          }
+          if(!opened && head!=null){
+            borrowed=opened=true;borrowedHeader=head.id;
+            borrowedList=p.songList==null?-1:p.songList.id;
+          }
+        }
+        if(borrowed && (head==null || head.id!=borrowedHeader || !deck.originalWide() ||
+            (song!=null && (p.songList==null || borrowedList!=p.songList.id)))){
+          finish(false,"请保持原版队列打开并稍后重试");return;
+        }
         if(!opened){
+          // A deferred read can become redundant while waiting for the mini player.
+          if(target==READ && song==null && (!dirty || b.sessionQueue.size()>1)){
+            finish(true,"队列已同步");return;
+          }
+          if(target==READ && song==null && (b.voiceBusy() || !c.pendingPlay.isEmpty())){
+            finish(false,"点歌优先，已停止队列扫描");return;
+          }
           Entry button=opener(p,b.title);
           if(!ready() || abort || !initial.equals(b.id)){finish(false,"页面已切换");return;}
           if(button==null){
@@ -209,6 +375,9 @@ final class NativeQueue {
         if(target==READ && song==null && b.voiceBusy()){close(p,false,"语音搜索优先，已停止队列扫描");return;}
         Matcher m=HEADER.matcher(head.label);if(!m.matches()){close(p,false,message);return;}
         int actual=Arrays.asList(MODES).indexOf(m.group(1)),count=Integer.parseInt(m.group(2));
+        if(song!=null && (actual!=initialMode || currentId()<0 || count!=labels.size())){
+          invalidate();close(p,false,"队列已更新，请重新选择");return;
+        }
         if(actual==previous){later(85);return;}
         mode=actual;
         if(target==CYCLE)target=((mode==3?0:mode)+1)%3;
@@ -250,6 +419,18 @@ final class NativeQueue {
       }
       return true;
     }
+    void select(Page p,Entry row,int pos){
+      if(!labels.get(pos).equals(row.label) || Collections.frequency(labels,row.label)!=1){
+        close(p,false,"队列歌曲无法唯一匹配");return;
+      }
+      if(currentId()==song.getQueueId()){
+        if(b.state!=null && b.state.getState()==android.support.v4.media.session.PlaybackStateCompat.STATE_PAUSED)b.controls.play();
+        selected=true;
+      }else selected=c.surface.doAction(row,ACTION_CLICK);
+      confirmBy=SystemClock.elapsedRealtime()+12000;
+      if(selected)later(280);
+      else close(p,false,"未能选中该歌曲");
+    }
     void readRows(Page p){
       // The sheet slides into place while the inner scroll offset is already zero.
       // Wait for the header to settle too, so clipped rows are not skipped on the first page.
@@ -264,7 +445,8 @@ final class NativeQueue {
       }
       List<Entry> page=new ArrayList<>();
       StringBuilder frame=new StringBuilder();
-      for(Entry e:p.items)if(e.tap() && e.label.contains("\n") && !e.title().isEmpty() && e.rect.width()>p.width*.55f){
+      for(Entry e:p.items)if(e.tap() && !e.edit && e.label.contains("\n") && !e.title().isEmpty() &&
+          (borrowed ? p.songList.rect.contains(e.rect) && !e.sub().isEmpty() : e.rect.width()>p.width*.55f)){
         if(p.songList!=null && !android.graphics.Rect.intersects(e.rect,p.songList.rect))continue;
         page.add(e);frame.append(e.id).append('/').append(e.rect.top).append(':').append(e.label).append('\u0001');
       }
@@ -274,6 +456,20 @@ final class NativeQueue {
       String key=frame.toString();long now=SystemClock.elapsedRealtime();
       if(!key.equals(priorPage)){priorPage=key;stableSince=now;later(120);return;}
       if(now-stableSince<(atStart?90:205)){later(100);return;}
+      if(borrowed){
+        // The user owns this window. Never navigate it to expose a requested row.
+        ArrayList<String> visible=new ArrayList<>();
+        for(Entry row:page)visible.add(row.label);
+        int start=Collections.indexOfSubList(labels,visible),pos=nativeRows.indexOf(song);
+        if(start<0 || start!=Collections.lastIndexOfSubList(labels,visible) ||
+            (p.listOffset<=1 && start!=0) || (p.listOffset>=p.listEnd-1 && start+page.size()!=expected)){
+          invalidate();finish(false,"队列已变化，请重新选择");return;
+        }
+        if(pos<start || pos>=start+page.size()){
+          finish(false,"请将所选歌曲滚动到可见区域后重试");return;
+        }
+        select(p,page.get(pos-start),pos);return;
+      }
       // A page is stable only after the header, offset, row identities and bounds all agree.
       if(!Float.isNaN(from) && (atStart ? p.listOffset>from+1 : p.listOffset<from-1))progressed(now);
       from=Float.NaN;
@@ -303,14 +499,7 @@ final class NativeQueue {
           invalidate();close(p,false,"队列已变化，请重新选择");return;
         }
         if(pos>=start && pos<seen.size()){
-          if(Collections.frequency(labels,labels.get(pos))!=1){close(p,false,"队列中存在同名同歌手歌曲");return;}
-          if(currentId()==song.getQueueId()){
-            if(!b.playing())b.controls.play();selected=true;
-          }else{
-            selected=c.surface.doAction(page.get(pos-start),ACTION_CLICK);
-          }
-          confirmBy=SystemClock.elapsedRealtime()+12000;
-          close(p,selected,"未能选中该歌曲");return;
+          select(p,page.get(pos-start),pos);return;
         }
       }else if(seen.size()==expected && (p.songList==null || p.listOffset>=p.listEnd-1)){
         install(seen);close(p,usingRows(),usingRows()?"队列已同步":"当前歌曲未匹配");return;
