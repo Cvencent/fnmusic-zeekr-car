@@ -103,7 +103,7 @@ final class CarCommands {
           if(target>=b.length){done.accept(false,"指定进度超出歌曲时长");return;}
           android.support.v4.media.session.PlaybackStateCompat before=b.state;
           b.controls.seekTo(target);
-          if(op==0x4001000 && !b.playing())b.controls.play();
+          if(op==0x4001000 && !b.playing())b.playCurrent();
           // A delayed UI tick can overshoot the target even though the session
           // already acknowledged it. Require a fresh sample from the same track.
           confirmed=()->id.equals(b.id) && b.state!=null && b.state!=before && b.state.getPosition()>=0

@@ -26,8 +26,12 @@ final class LoadingChecks {
       if(code!=STATE_PAUSED)state(t,code);
       long sent=android.os.SystemClock.elapsedRealtime();
       t.center.speak(0x4000001,new org.json.JSONObject());
-      // Ensure the main thread consumes Play while the late buffer is visible.
+      long dispatched=android.os.SystemClock.elapsedRealtime();
+      // Keep the original three-second bound and expose time spent waiting for
+      // the main queue separately from the simulated decoder hold.
       main(t,()->{});
+      t.result.append("resume input "+code+" binderMs="+(dispatched-sent)+" mainBarrierMs="
+          +(android.os.SystemClock.elapsedRealtime()-dispatched)+"\n");
       if(code==STATE_BUFFERING){
         // Publish the simulated decoder transition from the instrumentation
         // thread. A long UI frame must not also delay the simulated decoder.

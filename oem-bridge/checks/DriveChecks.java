@@ -614,21 +614,28 @@ public final class DriveChecks extends Instrumentation {
     if(extraFixture.equals("host-timeline")){
       center.readLyricsOnClock=true;
       click("海岸线");
-      expect("official player started",()->b.playing() && b.liveLine.startsWith("测试字幕 B") && !b.queueBusy());
+      expect("official player started",()->b.playing() && b.title.equals("海岸线"));
+      expect("official live captions",()->b.liveLine.startsWith("测试字幕 B") && !b.queueBusy());
       try{
         expect("official playback, full timeline before final line",()->b.playing() && b.position()<54000 && b.lines.size()==30
-            && center.lyric.contains("[00:58.000]测试字幕 B58") && center.clockLyric.equals(center.lyric));
+            && center.lyric.contains("[00:58.000]测试字幕 B新版58") && center.clockLyric.equals(center.lyric));
       }finally{result.append("rows="+b.lines.size()+" published="+center.published+" snapshot="+center.lyric.length()+" pull="+center.clockLyric.length()+"\n");}
       runOnMainSync(()->c.open(1));
       expect("future lines present on lyrics page and media card",()->officialLyrics() && d.lastLine<28 && b.vehicleLyrics().equals(center.lyric));
       shot("host-timeline");
+      expect("cover published",()->center.acceptedCover!=null);
       int cards=center.published;String line=b.liveLine;int at=d.lastLine;
+      android.net.Uri image=center.cover();
+      int queueSends=java.util.Collections.frequency(center.operations,31);
       java.util.concurrent.atomic.AtomicInteger resets=new java.util.concurrent.atomic.AtomicInteger();
       android.database.DataSetObserver observer=new android.database.DataSetObserver(){public void onChanged(){resets.incrementAndGet();}};
       runOnMainSync(()->d.lyrics.registerDataSetObserver(observer));
       try{expect("four real changes without new song cards",()->d.lastLine>=at+4 && !line.equals(b.liveLine) && center.clockLyric.equals(center.lyric));}
       finally{runOnMainSync(()->d.lyrics.unregisterDataSetObserver(observer));}
-      result.append("30 lines, extra cards="+(center.published-cards)+", list resets="+resets.get()+"\n");
+      int queues=java.util.Collections.frequency(center.operations,31)-queueSends;
+      boolean stable=image!=null && image.equals(center.cover()) && image.equals(center.acceptedCover);
+      result.append("30 lines, extra cards="+(center.published-cards)+", list resets="+resets.get()+", extra queues="+queues+", stable cover="+stable+"\n");
+      if(queues!=0 || !stable)throw new AssertionError("caption republished queue or changed cover");
       if(resets.get()!=0)throw new AssertionError("lyric list recreated during playback");
       if(center.published!=cards)throw new AssertionError("whole card flashed");
       expect("only current line highlighted with adjacent lines visible",()->{
@@ -643,7 +650,7 @@ public final class DriveChecks extends Instrumentation {
         return true;
       });
       runOnMainSync(()->{b.controls.seekTo(32000);});
-      expect("seek keeps future lines",()->d.lastLine>=16 && d.lastLine<25 && b.vehicleLyrics().contains("测试字幕 B58"));
+      expect("seek keeps future lines",()->d.lastLine>=16 && d.lastLine<25 && b.vehicleLyrics().contains("测试字幕 B新版58"));
       runOnMainSync(()->d.toggle());click("暮色公路");
       expect("new track replaces timeline",()->b.playing() && center.lyric.contains("测试字幕 A58") && !center.lyric.contains("测试字幕 B"));return;
     }
@@ -1051,16 +1058,32 @@ public final class DriveChecks extends Instrumentation {
     if(center.number(8)!=15 || !center.text(24).equals(list+":15"))throw new AssertionError("queue identity changed");
     runOnMainSync(()->d.list.performItemClick(null,1,1));
     expect("car returns to second track",()->!b.queueBusy() && b.title.equals("海岸线") && b.playing() && center.title.equals(b.title));
-    center.widget(46,0,1,"");expect("native widget repeat one",()->center.widgetCode==200 && b.modeIndex()==1 && "单曲".contentEquals(d.mode.getText()));
+    center.widget(46,0,1,"");expect("native widget repeat one",()->center.widgetCode==200 && b.modeIndex()==1 && "单曲循环".contentEquals(d.mode.getContentDescription()) && !b.queueBusy());
     if(center.number(18)!=1)throw new AssertionError("widget mode reporting");
     center.speak(0x2000400,new org.json.JSONObject().put("modeType",2));
     expect("native EVA shuffle",()->center.answer.equals("已随机播放") && b.modeIndex()==2 && b.queue.size()==16 && !b.queueBusy());
     center.widget(47,0,6,list+":15");expect("old queue rejected after shuffle",()->center.widgetCode==400 && b.title.equals("海岸线"));
-    runOnMainSync(()->d.mode.performClick());
-    expect("mode menu shows shuffle",()->d.menu!=null && d.menu.isShowing() && lookup(d.menu.panel,"随机播放")!=null && ((View)lookup(d.menu.panel,"随机播放").getParent()).isSelected());
-    shot("mode-options");
-    runOnMainSync(()->((View)lookup(d.menu.panel,"顺序播放").getParent()).performClick());
-    expect("native sequential",()->!b.queueBusy() && b.modeIndex()==3 && "顺序".contentEquals(d.mode.getText()) && b.queue.size()==16);
+    expect("four controls without voice, play centered",()->d.controls.getChildCount()==4 && lookup(d.controls,"语音")==null
+        && d.mode.isShown() && d.mode.getWidth()>0 && Math.abs(d.play.getLeft()+d.play.getRight()-d.controls.getWidth())<=3
+        && "随机播放".contentEquals(d.mode.getContentDescription()));
+    // Drop only the cache. The live sheet still starts in shuffle.
+    runOnMainSync(()->{b.nativeQueue.mode=-1;d.render();});
+    expect("unknown mode remains actionable",()->d.mode.isEnabled() && "切换播放模式".contentEquals(d.mode.getContentDescription()));
+    String[] labels={"列表循环","单曲循环","随机播放","顺序播放"};
+    for(int next:new int[]{3,0,1,2}){
+      int[] xy=new int[2];
+      runOnMainSync(()->{d.mode.getLocationOnScreen(xy);xy[0]+=d.mode.getWidth()/2;xy[1]+=d.mode.getHeight()/2;});
+      long down=SystemClock.uptimeMillis();
+      for(int action:new int[]{MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP}){
+        MotionEvent ev=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,xy[0],xy[1],0);
+        ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        try{sendPointerSync(ev);}finally{ev.recycle();}
+      }
+      expect("one tap confirmed "+labels[next],()->d.menu==null && !b.queueBusy() && b.modeIndex()==next
+          && labels[next].contentEquals(d.mode.getContentDescription()) && b.queue.size()==16);
+      if(center.number(18)!=(next==3?0:next))throw new AssertionError("vehicle mode "+next);
+      shot("mode-"+next);
+    }
     center.widget(46,0,0,"");expect("native list loop restored",()->center.widgetCode==200 && b.modeIndex()==0 && !b.queueBusy());
     runOnMainSync(()->d.toggle());
     expect("playlist still active after controls",()->d.cockpit.isShown() && d.cockpit.mode==Cockpit.DETAIL && !d.cockpit.manual && lookup(d.cockpit,"播放全部")!=null);
@@ -1322,13 +1345,13 @@ public final class DriveChecks extends Instrumentation {
     voiceListTest=args!=null && "voice-list".equals(args.getString("fixture"));
     String key=args==null?"":args.getString("fixture","");
     if(key.matches("host-timeline|search-entry|search-state|search-detail|artist-play|artist-albums|intent-controls|voice-album|voice-album-last|voice-history|voice-favorites|voice-downloads|voice-guards|voice-expiry|voice-chart|voice-background|session-probe"))extraFixture=key;
-    originalTest=key.matches("original-wide|wide-controls|wide-source|wide-actions|wide-voice|wide-queue|wide-continuous|wide-settings|stream");
+    originalTest=key.matches("original-wide|wide-controls|wide-compare|wide-source|wide-actions|wide-voice|wide-queue|wide-continuous|wide-settings|stream");
     if(originalTest || key.equals("split-safe"))playerCase=key;
-    if(key.matches("player-tabs|system-lyrics|card-refresh|loading|voice-resume|source-(all|recovery|manual|delayed|stuck|late|silent|slow|restore|race|cancel|denied|twice|return|replay|type|card|blocked|lost|expired|stall)")){protocolTest=true;playerCase=key;}
+    if(key.matches("player-tabs|system-lyrics|card-refresh|loading|voice-resume|wake-retry|source-(all|recovery|manual|delayed|stuck|late|silent|slow|restore|race|cancel|denied|twice|return|replay|type|card|blocked|lost|expired|stall)")){protocolTest=true;playerCase=key;}
     if(key.equals("source-start")){protocolTest=true;sourceTest=true;}
     if(key.equals("cold-play") || key.equals("cold-widget")){centerTest=true;coldTest=true;widgetStart=key.equals("cold-widget");}
     if(key.equals("widget-series")){protocolTest=true;repeatWidget=true;}
-    center.recordCover=key.equals("card-refresh");
+    center.recordCover=key.equals("card-refresh") || key.equals("host-timeline");
     if(centerTest || protocolTest || modeTest || voiceListTest || !extraFixture.isEmpty() || key.matches("wide-source|wide-actions|wide-voice|wide-queue|wide-continuous"))center.install();start();
   }
   boolean clears(View control, View dock) {
@@ -1609,7 +1632,7 @@ public final class DriveChecks extends Instrumentation {
     if(d.page!=1 || !b.liveLine.startsWith("测试字幕 B"))return false;
     if(b.lines.isEmpty())return d.showingLive && d.captions.isShown() && b.liveLine.contentEquals(d.current.getText()) && !d.intro.isShown();
     if(d.showingLive || !d.lyricList.isShown() || d.lyricList.getCount()!=30 || b.lines.size()!=30 || d.lastLine<0 || d.lastLine>=30)return false;
-    for(int i=0;i<30;i++)if(b.lines.get(i).timeMs!=i*2000L || !b.lines.get(i).text.equals(String.format(Locale.ROOT,"测试字幕 B%02d",i*2)))return false;
+    for(int i=0;i<30;i++)if(b.lines.get(i).timeMs!=i*2000L || !b.lines.get(i).text.equals(String.format(Locale.ROOT,"测试字幕 B新版%02d",i*2)))return false;
     return Math.abs(b.position()-d.lastLine*2000L)<2500 && lookup(d.lyricList,b.lines.get(d.lastLine).text)!=null;
   }
   void library() throws Exception {
@@ -1862,6 +1885,7 @@ public final class DriveChecks extends Instrumentation {
         if(playerCase.equals("wide-settings"))settingsEntry();
         else if(playerCase.equals("stream"))StreamChecks.run(this);
         else if(playerCase.equals("wide-controls"))WideControlsChecks.run(this);
+        else if(playerCase.equals("wide-compare"))WideControlsChecks.compare(this);
         else if(playerCase.equals("wide-source"))WideControlsChecks.source(this);
         else if(playerCase.equals("wide-actions"))WideControlsChecks.actions(this);
         else if(playerCase.equals("wide-voice"))WideMediaChecks.voice(this);
@@ -1910,6 +1934,7 @@ public final class DriveChecks extends Instrumentation {
       if(!playerCase.isEmpty()){
         if(playerCase.equals("loading"))LoadingChecks.run(this);
         else if(playerCase.equals("voice-resume"))LoadingChecks.resume(this);
+        else if(playerCase.equals("wake-retry"))WakeChecks.run(this);
         else if(playerCase.equals("system-lyrics"))CaptionChecks.run(this);
         else if(playerCase.equals("player-tabs"))PlayerChecks.run(this);
         else if(playerCase.startsWith("source-")){

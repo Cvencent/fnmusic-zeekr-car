@@ -94,6 +94,16 @@ final class MusicSurface {
       }
       return found;
     }
+    boolean sameViewport(Page other){
+      if(other==null || width!=other.width || height!=other.height || items.size()!=other.items.size()
+          || listOffset!=other.listOffset || listEnd!=other.listEnd || scroll==null || other.scroll==null
+          || scroll.id!=other.scroll.id || scroll.actions!=other.scroll.actions || !scroll.rect.equals(other.scroll.rect))return false;
+      for(int i=0;i<items.size();i++){
+        Entry a=items.get(i),b=other.items.get(i);
+        if(a.id!=b.id || a.actions!=b.actions || a.edit!=b.edit || a.selected!=b.selected || !a.rect.equals(b.rect) || !a.label.equals(b.label))return false;
+      }
+      return true;
+    }
     String key(){
       StringBuilder s=new StringBuilder();
       for(Entry e:items)if(!e.label.isEmpty() || e.edit)s.append(e.id).append(e.selected?'*':':').append(e.label).append('|');
@@ -106,11 +116,29 @@ final class MusicSurface {
   private final Map<String,Field> fields=new HashMap<>();
   private boolean enabled;
   MusicSurface(View root){this.root=root;}
+  private static Field accessible(Class<?> type,String name)throws ReflectiveOperationException{
+    Field f=type.getDeclaredField(name);f.setAccessible(true);return f;
+  }
   private Object read(Object from,String name)throws ReflectiveOperationException{
     Field f=fields.get(name);
-    if(f==null){f=from.getClass().getDeclaredField(name);f.setAccessible(true);fields.put(name,f);}
+    if(f==null){f=accessible(from.getClass(),name);fields.put(name,f);}
     return f.get(from);
   }
+  // Keep only field metadata. Read the live values on every pass, including
+  // every click check, without map lookups or boxing primitive flags/actions.
+  private static final class NodeFields {
+    final Class<?> type;
+    final Field flags,rect,label,actions;
+    final boolean primitiveFlags,primitiveActions;
+    NodeFields(Class<?> type)throws ReflectiveOperationException{
+      this.type=type;
+      flags=accessible(type,"flags");rect=accessible(type,"globalRect");
+      label=accessible(type,"label");actions=accessible(type,"actions");
+      primitiveFlags=flags.getType()==int.class || flags.getType()==long.class;
+      primitiveActions=actions.getType()==int.class;
+    }
+  }
+  private NodeFields nodeFields;
   static View find(View v){
     if(v.getClass().getName().equals("io.flutter.embedding.android.FlutterView"))return v;
     if(v instanceof ViewGroup){ViewGroup g=(ViewGroup)v;for(int i=0;i<g.getChildCount();i++){View child=find(g.getChildAt(i));if(child!=null)return child;}}
@@ -133,12 +161,15 @@ final class MusicSurface {
     }
     enabled=false;p.width=view.getWidth();p.height=view.getHeight();
     for(Map.Entry<?,?> row:tree.entrySet()){
-      Object node=row.getValue();long flags=((Number)read(node,"flags")).longValue();
+      Object node=row.getValue();
+      NodeFields f=nodeFields;
+      if(f==null || f.type!=node.getClass())nodeFields=f=new NodeFields(node.getClass());
+      long flags=f.primitiveFlags?f.flags.getLong(node):((Number)f.flags.get(node)).longValue();
       if((flags & (1L<<13))!=0) continue;
-      Rect r=(Rect)read(node,"globalRect");if(r==null||!r.intersects(0,0,p.width,p.height))continue;
+      Rect r=(Rect)f.rect.get(node);if(r==null||!r.intersects(0,0,p.width,p.height))continue;
       boolean edit=(flags & 16)!=0;
-      String label=edit?"":Objects.toString(read(node,"label"),"").trim();
-      int actions=(Integer)read(node,"actions");
+      String label=edit?"":Objects.toString(f.label.get(node),"").trim();
+      int actions=f.primitiveActions?f.actions.getInt(node):(Integer)f.actions.get(node);
       // Keep unlabeled scroll containers even when they are not tappable.
       if(!edit && label.isEmpty() && (actions & (1|12|48))==0)continue;
       Entry e=new Entry((Integer)row.getKey(),actions,label,new Rect(r),edit);

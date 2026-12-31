@@ -72,7 +72,16 @@ def response(path, query):
             return dict(list=[])
         marker = 'A' if track == guid(0) else 'B'
         text = '\n'.join(f'[00:{s:02d}.00]测试字幕 {marker}{s:02d}' for s in range(0, 60, 2))
-        return dict(preferred=guid(81), list=[dict(guid=guid(81), trackGUID=track, content=text, offset=0)])
+        if marker == 'B':
+            # Server returns the lyric ID, not the track ID. Dates are numeric seconds.
+            text = text.replace('测试字幕 B', '测试字幕 B新版')
+            now = int(time.time())
+            def version(n, source, content):
+                return dict(guid=guid(n), source=source, content=content, offset=0,
+                            isLRC=True, createdAt=now, updatedAt=now)
+            return dict(preferred=guid(81), list=[version(82, 1, text.replace('字幕', '备选')),
+                                                   version(81, 2, text)])
+        return dict(preferred=guid(80), list=[dict(guid=guid(80), trackGUID=track, content=text, offset=0)])
     if path.endswith('/playlist/detail'):
         return next((row for row in playlists if row['guid'] in query), playlists[0])
     if path.endswith('/track/transcode'):

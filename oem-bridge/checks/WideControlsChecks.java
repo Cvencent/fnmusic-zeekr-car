@@ -240,6 +240,47 @@ final class WideControlsChecks {
     t.expect("paused "+title,()->title.equals(b.title) && !b.playing() && !b.loading() && wide()
         && key("播放")!=null && page(p->mini(p,"播放")!=null));
   }
+  // End-to-end tab readiness, not a frame-rate estimate. Use the same host,
+  // pointer injection, semantic state and probes for both layouts. Exclude
+  // layout changes and one warm-up round in each layout from the medians.
+  static void compare(DriveChecks t)throws Exception{
+    WideControlsChecks check=new WideControlsChecks(t);
+    t.expect("comparison fixture home",()->{
+      check.b=OemBridge.live;check.d=check.b==null?null:check.b.screen;
+      return check.page(p->p.home() && track(p,"暮色公路")!=null);
+    });
+    check.laps(false);
+    check.rail("更多");check.menu("大按钮布局");
+    t.expect("comparison large home",()->check.tabReady(true,false));
+    check.laps(true);
+  }
+  private boolean tabReady(boolean large,boolean library){
+    Cockpit c=d.cockpit;
+    if(large){
+      if(!c.isShown() || c.goal!=0 || c.leaving!=0 || c.preview!=0 || d.menu!=null
+          || c.mode!=(library?Cockpit.LIB:Cockpit.HOME) || t.lookup(c,library?"全部歌曲":"暮色公路")==null)return false;
+    }else if(!wide())return false;
+    try{
+      Page p=c.surface.snapshot();
+      return p.tabs() && (library?p.library() && p.action("全部歌曲")!=null:p.home() && track(p,"暮色公路")!=null);
+    }catch(ReflectiveOperationException|RuntimeException unavailable){return false;}
+  }
+  private void laps(boolean large)throws Exception{
+    for(int lap=0;lap<4;lap++)for(boolean library:new boolean[]{true,false}){
+      String label=library?"媒体库":"首页";
+      t.expect("tab touch "+label,()->{
+        if(!tabReady(large,!library))return false;
+        if(large){
+          View v=d.cockpit.nav[library?1:0];return target(v,v.getWidth()/2,v.getHeight()/2);
+        }
+        return page(p->{Entry e=p.action(label);return e!=null && e.tap()
+            && target(MusicSurface.find(d.flutter),e.rect.centerX(),e.rect.centerY());});
+      });
+      long start=SystemClock.elapsedRealtime();tap();
+      t.expect("tab settled "+label,()->tabReady(large,library));
+      t.result.append("nav layout="+(large?"large":"stock")+" lap="+lap+" tab="+label+" ms="+(SystemClock.elapsedRealtime()-start)+"\n");
+    }
+  }
   private void exercise()throws Exception{
     t.expect("wide fixture home with separate rail",()->{
       b=OemBridge.live;d=b==null?null:b.screen;

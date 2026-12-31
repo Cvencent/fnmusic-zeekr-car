@@ -48,6 +48,35 @@ final class CaptionChecks {
     if(!HostLyricCache.parse(obj.toString(),track).isEmpty())throw new AssertionError("single caption");
     row.put("content",text);obj.put("code",401);
     if(!HostLyricCache.parse(obj.toString(),track).isEmpty())throw new AssertionError("rejected response");
+    obj.put("code",0);row.remove("trackGUID");alt.remove("trackGUID");
+    String timed="[00:02.00]"+FIRST+"\n[00:06.00]"+SECOND+"\n[00:20.00]末行";
+    row.put("guid",server).put("isLRC",true).put("content",timed).put("offset",0);
+    alt.put("guid",other).put("content",timed+"备选").put("isLRC",true);
+    data.put("preferred",server);
+    java.util.TreeMap<Long,String> cues=new java.util.TreeMap<>();
+    cues.put(2340L,FIRST);
+    HostLyricCache.Match one=new HostLyricCache.Match("海岸线","北岸乐队","天际线",180000,cues);
+    HostLyricCache.parse(obj.toString(),track,one);
+    if(!one.result().isEmpty())throw new AssertionError("single cue misidentified a song");
+    cues.put(6170L,SECOND);
+    HostLyricCache.Match two=new HostLyricCache.Match("海岸线","北岸乐队","天际线",180000,cues);
+    HostLyricCache.parse(obj.toString(),track,two);
+    if(!timed.equals(two.result()) || two.score(timed.replace("00:06","00:16"))!=0 || two.score(timed.replace("00:20","04:20"))!=0)
+      throw new AssertionError("anonymous preferred timing or duration");
+    row.put("content",timed+"另一版本");HostLyricCache.parse(obj.toString(),track,two);
+    if(!two.result().isEmpty())throw new AssertionError("conflicting anonymous candidates");
+    String tagged="[ti:海岸线]\n[ar:北岸乐队]\n[al:天际线]\n"+timed;
+    if(one.score(tagged)==0 || one.score(tagged.replace("北岸乐队","其他歌手"))!=0 || one.score(tagged.replace("天际线","其他专辑"))!=0
+        || two.score(tagged)==0 || two.score(tagged.replace("海岸线","另一首"))!=0
+        || two.score(tagged.replace("北岸乐队","其他歌手"))!=0 || two.score(tagged.replace("天际线","其他专辑"))!=0)
+      throw new AssertionError("same title artist/album isolation");
+    row.put("trackGUID",other).put("content",tagged);HostLyricCache.parse(obj.toString(),track,one);
+    if(!one.result().isEmpty())throw new AssertionError("wrong explicit track accepted");
+    android.support.v4.media.session.MediaSessionCompat.QueueItem q=new android.support.v4.media.session.MediaSessionCompat.QueueItem(
+        new android.support.v4.media.MediaDescriptionCompat.Builder().setMediaId(track).setTitle("海岸线 - 北岸乐队").setSubtitle(FIRST).build(),9);
+    android.support.v4.media.session.MediaSessionCompat.QueueItem fixed=OemBridge.stableRow(q,track,"海岸线","北岸乐队");
+    if(fixed.getQueueId()!=9 || !"北岸乐队".contentEquals(fixed.getDescription().getSubtitle()) || OemBridge.stableRow(q,other,"海岸线","北岸乐队")!=q)
+      throw new AssertionError("single-item queue stability");
   }
   private static MediaMetadataCompat late(String id,String key,String value){
     MediaMetadataCompat.Builder item=new MediaMetadataCompat.Builder(frame(SECOND,null)).putString(METADATA_KEY_MEDIA_ID,id);
@@ -84,7 +113,16 @@ final class CaptionChecks {
       b.metadata(late("new",null,null));
     });
     b.io.submit(()->{}).get(8,java.util.concurrent.TimeUnit.SECONDS);
-    t.runOnMainSync(()->{if(!b.lines.isEmpty())throw new AssertionError("stale asynchronous lyrics");});
+    t.runOnMainSync(()->{
+      if(!b.lines.isEmpty())throw new AssertionError("stale asynchronous lyrics");
+      MediaMetadataCompat item=late("same-id",null,null);
+      b.metadata(new MediaMetadataCompat.Builder(item).putString("artworkCacheKey","scope-A")
+          .putString("translatedLyrics",full).build());
+      if(b.translations.size()!=2)throw new AssertionError("scope A translation missing");
+      b.metadata(new MediaMetadataCompat.Builder(item).putString("artworkCacheKey","scope-B").build());
+      if(!b.translated.isEmpty() || !b.translations.isEmpty())throw new AssertionError("translation crossed account scope");
+    });
+    t.result.append("same media ID, new artwork scope clears translated lyrics OK\n");
   }
   static void run(DriveChecks t)throws Exception{
     checkCache();t.result.append("cache scope, preferred lyric, offset and invalid responses OK\n");

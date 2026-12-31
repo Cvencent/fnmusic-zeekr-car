@@ -13,7 +13,7 @@ import static com.cvencent.fnmusic.zeekr.oem.MusicSurface.*;
  * underneath the car layout. Never infer a play queue from the current library page. */
 final class NativeQueue {
   static final String[] MODES={"列表循环","单曲循环","随机播放","顺序播放"};
-  static final int CYCLE=4, READ=-1;
+  static final int CYCLE=4, CYCLE_UI=5, READ=-1;
   private static final Pattern HEADER=Pattern.compile("^(列表循环|单曲循环|随机播放|顺序播放)\\s*·\\s*([1-9][0-9]{0,6})$");
   final OemBridge b;
   int mode=-1;
@@ -102,8 +102,13 @@ final class NativeQueue {
       for(Entry e:p.items){
         if(!e.tap() || Math.abs(e.rect.centerY()-cy)>h/4)continue;
         if(e.rect.right<=control.rect.left && control.rect.left-e.rect.right<h && Arrays.asList(e.label.split("\n")).contains(title))song=true;
+        // Flutter rounds each edge independently. At 200 dpi the two 28 dp
+        // controls can be 36 and 35 pixels wide on the same row.
         if(e.label.isEmpty() && e.rect.left>=control.rect.right && e.rect.left-control.rect.right<h &&
-           e.rect.height()==h && e.rect.width()==control.rect.width())button=e;
+           Math.abs(e.rect.height()-h)<=1 && Math.abs(e.rect.width()-control.rect.width())<=1){
+          if(button!=null)return null;
+          button=e;
+        }
       }
       if(song && button!=null)return button;
     }
@@ -264,7 +269,7 @@ final class NativeQueue {
       started=SystemClock.elapsedRealtime();deadline=started+9500;
       run();
     }
-    // Only verified progress buys more time. A blocked or moving sheet never renews itself.
+    // Only verified progress buys more time. Repeated frames cannot renew a deadline.
     void progressed(long now){
       deadline=Math.max(deadline,Math.min(started+21000,now+5000));
     }
@@ -280,7 +285,7 @@ final class NativeQueue {
     float previousOffset=Float.NaN,from=Float.NaN;
     int layoutBottom=-1,scrollId,scrollDirection;
     long scrollAt;
-    boolean retriedScroll;
+    boolean retriedScroll,scrollMoved;
     String priorPage="";
     long stableSince;
     boolean rescanned;
@@ -301,8 +306,10 @@ final class NativeQueue {
       if(borrowed){finish(ok,msg);return;}
       success=ok;message=msg;
       Entry close=p.action("关闭");
-      if(close!=null && close.id==closeId && header(p)!=null && c.surface.doAction(close,ACTION_CLICK)){
-        closing=true;closeBy=SystemClock.elapsedRealtime()+(target==READ && song==null?5000:2200);later(85);
+      if(close!=null && close.id==closeId && header(p)!=null && c.surface.doAction(p,close,ACTION_CLICK)){
+        // Closing is passive. Give the host animation the same grace as a queue
+        // read after a verified mode change, without clicking Close or Mode again.
+        closing=true;closeBy=SystemClock.elapsedRealtime()+(song==null?5000:2200);later(85);
       }else finish(false,"队列页面已变化");
     }
     public void run(){
@@ -365,7 +372,7 @@ final class NativeQueue {
             if(now<deadline-7000){later(140);return;}
             finish(false,"当前页面未提供播放队列");return;
           }
-          if(!c.surface.doAction(button,ACTION_CLICK)){finish(false,"队列入口已更新");return;}
+          if(!c.surface.doAction(p,button,ACTION_CLICK)){finish(false,"队列入口已更新");return;}
           opened=true;later(110);return;
         }
         if(head==null){if(now<deadline && closeId==-1){later(95);return;}finish(false,"飞牛队列未就绪");return;}
@@ -386,10 +393,12 @@ final class NativeQueue {
         }
         if(actual==previous){later(85);return;}
         mode=actual;
-        if(target==CYCLE)target=((mode==3?0:mode)+1)%3;
+        // Resolve once from the live sheet, even if the cached mode was unknown.
+        if(target==CYCLE_UI)target=(actual+1)%MODES.length;
+        else if(target==CYCLE)target=((mode==3?0:mode)+1)%3;
         if(target>=0){
           if(mode==target){close(p,true,"已"+MODES[mode]);return;}
-          if(taps>=3 || !c.surface.doAction(head,ACTION_CLICK)){close(p,false,"未能确认播放模式");return;}
+          if(taps>=3 || !c.surface.doAction(p,head,ACTION_CLICK)){close(p,false,"未能确认播放模式");return;}
           if(mode==2 || mode==1){invalidate();mode=actual;}
           taps++;previous=mode;later(95);return;
         }
@@ -405,9 +414,9 @@ final class NativeQueue {
       }catch(ReflectiveOperationException|RuntimeException ex){finish(false,"无法确认飞牛队列状态");}
     }
     void scroll(Page p,int direction){
-      if(p.songList==null || ++turns>32 || !c.surface.doAction(p.songList,direction)){close(p,false,"无法确认完整队列");return;}
+      if(p.songList==null || ++turns>32 || !c.surface.doAction(p,p.songList,direction)){close(p,false,"无法确认完整队列");return;}
       from=p.listOffset;scrollAt=SystemClock.elapsedRealtime();scrollId=p.songList.id;
-      scrollDirection=direction;retriedScroll=false;previousOffset=Float.NaN;later(280);
+      scrollDirection=direction;retriedScroll=scrollMoved=false;previousOffset=Float.NaN;later(180);
     }
     // Acknowledging a scroll action is different from rendering the next page.
     // Keep the same request pending across slow frames and transient layouts.
@@ -415,11 +424,18 @@ final class NativeQueue {
       if(Float.isNaN(from))return false;
       if(p.songList==null)return true;
       float distance=scrollDirection==ACTION_SCROLL_FORWARD?p.listOffset-from:from-p.listOffset;
-      if(distance>=1)return false;
+      if(distance>=1){
+        // Scrolling from the tail can take longer than opening the sheet. Only
+        // the first verified move of this list buys time for row stabilization.
+        if(!scrollMoved && p.songList.id==scrollId){
+          scrollMoved=true;progressed(SystemClock.elapsedRealtime());
+        }
+        return false;
+      }
       if(!retriedScroll && SystemClock.elapsedRealtime()-scrollAt>=3500 &&
           p.songList.id==scrollId && Math.abs(distance)<1){
         retriedScroll=true;
-        if(!c.surface.doAction(p.songList,scrollDirection)){
+        if(!c.surface.doAction(p,p.songList,scrollDirection)){
           close(p,false,"队列翻页未确认");return true;
         }
       }
@@ -432,7 +448,7 @@ final class NativeQueue {
       if(currentId()==song.getQueueId()){
         if(b.state!=null && b.state.getState()==android.support.v4.media.session.PlaybackStateCompat.STATE_PAUSED)b.controls.play();
         selected=true;
-      }else selected=c.surface.doAction(row,ACTION_CLICK);
+      }else selected=c.surface.doAction(p,row,ACTION_CLICK);
       confirmBy=SystemClock.elapsedRealtime()+12000;
       if(selected)later(280);
       else close(p,false,"未能选中该歌曲");
@@ -462,6 +478,16 @@ final class NativeQueue {
       String key=frame.toString();long now=SystemClock.elapsedRealtime();
       if(!key.equals(priorPage)){priorPage=key;stableSince=now;later(120);return;}
       if(now-stableSince<(atStart?90:205)){later(100);return;}
+      // A selection can already be visible on the last page of a long queue.
+      // Require the entire visible suffix and unique target, not just a title.
+      if(!borrowed && song!=null && p.songList!=null && p.listOffset>1 && Math.abs(p.listOffset-p.listEnd)<=1){
+        int start=expected-page.size(),pos=nativeRows.indexOf(song);
+        boolean suffix=start>=0 && pos>=start && pos<expected;
+        for(int i=0;suffix && i<page.size();i++)suffix=labels.get(start+i).equals(page.get(i).label);
+        if(suffix && p.songList.rect.contains(page.get(pos-start).rect)){
+          select(p,page.get(pos-start),pos);return;
+        }
+      }
       if(borrowed){
         // The user owns this window. Never navigate it to expose a requested row.
         ArrayList<String> visible=new ArrayList<>();

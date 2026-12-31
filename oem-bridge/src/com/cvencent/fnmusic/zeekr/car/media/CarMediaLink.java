@@ -36,15 +36,16 @@ public final class CarMediaLink implements AutoCloseable {
     void run(int semantic, JSONObject args, java.util.function.BiConsumer<Boolean,String> result);
   }
   public Commands commands;
-  public Runnable sourceLost,sourceGranted;
+  public Runnable sourceLost,sourceGranted,selectionPlay;
   public void ifOwner(Runnable action){
     Link active=link;
     if(active==null || !active.ready || closed)return;
     int generation=cancelGeneration;
     worker.post(()->{
       if(generation!=cancelGeneration || !active.current() || !active.claimed || active.lost)return;
+      int epoch=active.ownerEpoch;
       if(active.reconcileOwner(generation))
-        main.post(()->{if(generation==cancelGeneration && active.current() && !active.lost && active.claimed)action.run();});
+        main.post(()->{if(generation==cancelGeneration && epoch==active.ownerEpoch && active.current() && !active.lost && active.claimed && active.confirmedOwner)action.run();});
     });
   }
   private volatile CarQueue queue = new CarQueue(java.util.Collections.emptyList());
@@ -751,7 +752,10 @@ public final class CarMediaLink implements AutoCloseable {
       sent=false;refreshQueue=true;
       Info atSelection=latest;
       if (!atSelection.playing && playable && !atSelection.title.isEmpty()) {
-        main.post(()->{if(generation==cancelGeneration && current() && ready && claimed && !lost && !latest.playing && playable && atSelection.id.equals(latest.id))controls.play();});
+        main.post(()->{
+          if(generation!=cancelGeneration || !current() || !ready || !claimed || lost || latest.playing || !playable || !atSelection.id.equals(latest.id))return;
+          if(selectionPlay!=null)selectionPlay.run();else controls.play();
+        });
       }
       publish(false);
     }
@@ -1221,6 +1225,7 @@ public final class CarMediaLink implements AutoCloseable {
     // Called from Binder, including reentrant calls during a worker IPC.
     // Never hold this monitor while calling the media service.
     private synchronized void ownerChanged(boolean mine){
+      int generation=cancelGeneration;
       lost=!mine;
       if(mine)confirmOwner();
       else{confirmedOwner=false;ownership="系统已切换到其他音源";}
@@ -1234,7 +1239,9 @@ public final class CarMediaLink implements AutoCloseable {
           pendingOwner=null;pendingVoice=0;
           main.post(()->{
             if(!current() || !lost || epoch!=ownerEpoch)return;
-            if(sourceLost!=null)sourceLost.run();
+            // A new tap can already have been refused by the time this earlier
+            // loss reaches main. Keep its result, but still silence old audio.
+            if(generation==cancelGeneration && sourceLost!=null)sourceLost.run();
             if(latest.playing)controls.pause();
           });
         }else if(!lost)refreshGrant();

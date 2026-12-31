@@ -41,9 +41,32 @@ final class Glass {
   }
   void refresh(){
     for(Pane pane:panes.keySet())if(pane!=null)pane.invalidateSelf();
-    Bitmap light=album!=null?album:road;
-    if(deck.cockpit!=null)swap(deck.cockpit.ambient,light);
+    refreshAmbient();
     refreshBackdrop();
+  }
+  private Bitmap ambientSource;
+  private int ambientWidth,ambientHeight;
+  // The backdrop is already blurred to 80 px. Blend the stationary tint once
+  // at the window aspect ratio instead of shading the entire window every frame.
+  void refreshAmbient(){
+    if(deck.cockpit==null)return;
+    Bitmap light=album!=null?album:road;
+    int w=deck.root.getWidth(),h=deck.root.getHeight();
+    if(w<=0 || h<=0 || (light==ambientSource && w==ambientWidth && h==ambientHeight))return;
+    ambientSource=light;ambientWidth=w;ambientHeight=h;
+    if(light==null){swap(deck.cockpit.ambient,null);return;}
+    float ratio=320f/Math.max(w,h);
+    int width=Math.max(1,Math.round(w*ratio)),height=Math.max(1,Math.round(h*ratio));
+    Bitmap merged=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
+    Canvas canvas=new Canvas(merged);canvas.drawColor(Deck.NIGHT);
+    float scale=Math.max(width/(float)light.getWidth(),height/(float)light.getHeight());
+    float dx=(width-light.getWidth()*scale)/2,dy=(height-light.getHeight()*scale)/2;
+    Paint paint=new Paint(Paint.FILTER_BITMAP_FLAG);
+    canvas.drawBitmap(light,null,new RectF(dx,dy,width-dx,height-dy),paint);
+    paint.setShader(new LinearGradient(0,0,0,height,new int[]{0xad121017,0xb3110e15,0xe6110e15,0xf4111017},null,Shader.TileMode.CLAMP));
+    canvas.drawRect(0,0,width,height,paint);
+    merged.setHasAlpha(false);
+    swap(deck.cockpit.ambient,merged);
   }
   void refreshBackdrop(){
     Bitmap next=deck.full?artwork:stage;

@@ -153,9 +153,36 @@ public final class LinkProtocolChecks {
       }
     }
   }
+  // Deliver a loss and a new Play in one UI turn. Drain the link worker before
+  // the UI handles the loss, so the newer rejection has already set lost=true.
+  private static void delayedLoss(Instrumentation test,Context ctx,MediaControllerCompat.TransportControls controls,
+      PendingIntent open,StringBuilder report)throws Exception{
+    MockCenter m=new MockCenter();m.owner="com.trim.music";
+    AtomicInteger cancelled=new AtomicInteger(),rejected=new AtomicInteger(),started=new AtomicInteger();
+    try(CarMediaLink client=new CarMediaLink(ctx,controls,open,ignored->{})){
+      client.sourceLost=()->{cancelled.incrementAndGet();client.cancelStart();};
+      client.update(new CarMediaLink.Info("a","paused","","",90000,0,false,null,""));
+      m.attach(client);await(()->m.selectedCards>0,"initial owner before delayed loss");
+      java.lang.reflect.Field field=CarMediaLink.class.getDeclaredField("worker");field.setAccessible(true);
+      Handler worker=(Handler)field.get(client);
+      java.util.concurrent.CountDownLatch drained=new java.util.concurrent.CountDownLatch(1);
+      java.util.concurrent.FutureTask<Void> turn=new java.util.concurrent.FutureTask<>(()->{
+        m.deny=true;m.other();
+        client.beforePlay(ok->{if(ok)started.incrementAndGet();else rejected.incrementAndGet();});
+        worker.post(drained::countDown);
+        check(drained.await(1500,java.util.concurrent.TimeUnit.MILLISECONDS),"source worker did not drain");
+        return null;
+      });
+      test.runOnMainSync(turn);turn.get();test.runOnMainSync(()->{});
+      report.append("delayed loss: cancelled="+cancelled+" rejected="+rejected+" started="+started+" requests="+m.requests+"\n");
+      check(m.requests==1 && cancelled.get()==0 && rejected.get()==1 && started.get()==0,"old loss cancelled newer denial");
+      m.other();await(()->cancelled.get()==1,"current loss ignored");
+    }
+  }
   /** A wake event may arrive without a new source callback or a player update. */
   public static void recovery(Instrumentation test,Context ctx,MediaControllerCompat.TransportControls controls,
       PendingIntent open,StringBuilder report)throws Exception{
+    delayedLoss(test,ctx,controls,open,report);
     java.util.List<String> failures=new java.util.ArrayList<>();
     for(String scenario:new String[]{"type","card","wake","silent-return","selection","foreign","cancel"}){
       MockCenter m=new MockCenter();

@@ -28,15 +28,19 @@ public final class OemBridge {
   private Object owner;
   private CarMediaLink link;
   NetworkResume network;
-  void resumeOwner(NetworkResume source){
-    String interrupted=id;
-    int serial=playSerial;
-    if(link!=null)link.ifOwner(()->{
-      if(serial!=playSerial || network!=source || !refreshSession())return;
-      if(serial==playSerial && network==source && source.online && interrupted.equals(id) && can(ACTION_PLAY) && state.getState()==STATE_ERROR && source.consume()){
-        EventLog.log("网络","网络已恢复，尝试续播当前曲目");controls.play();
+  void resumeOwner(NetworkResume source,int token){
+    CarMediaLink active=link;
+    if(active!=null)active.ifOwner(()->{
+      if(active!=link || network!=source || !source.pending(token) || !refreshSession())return;
+      if(source.consume(token)){
+        EventLog.log("网络","已确认飞牛音源，尝试续播当前曲目");
+        try{controls.play();}catch(RuntimeException unavailable){EventLog.log("网络","播放服务暂不可用");}
       }
     });
+  }
+  void playCurrent(){
+    if(network!=null && link!=null)network.requested();
+    controls.play();
   }
   private MediaControllerCompat controller;
   private MediaControllerCompat.Callback callback;
@@ -84,9 +88,12 @@ public final class OemBridge {
   private Map<String,Object> lyricPayload=Collections.emptyMap();
   private String lyricTrack="",lyricArtKey="";
   private Runnable retryLyrics;
-  private static final int[] RETRY_MS={350,900,2200,4800,8500};
+  private static final int[] RETRY_MS={350,1000,1700,3200,5200,8500,14000,20000};
+  private int lyricSlices;
+  private int nextCueCount;
+  private boolean awaitingCues;
   private void cancelLyricsRead(){
-    ++lyricGeneration;
+    ++lyricGeneration;lyricSlices=0;awaitingCues=false;nextCueCount=2;
     if(retryLyrics!=null){main.removeCallbacks(retryLyrics);retryLyrics=null;}
   }
   private boolean acceptLyrics(String text,boolean fallback){
@@ -106,20 +113,39 @@ public final class OemBridge {
   }
   private void readLyrics(MediaMetadataCompat item,HostLyricCache cache,int generation,int attempt){
     if(owner==null || generation!=lyricGeneration || !NativeLyrics.window(lines))return;
+    retryLyrics=null;awaitingCues=false;
+    // Capture the live lines on the session thread. Only the I/O worker touches MMKV.
+    HostLyricCache.Match evidence=new HostLyricCache.Match(title,artist,album,length,receivedLines);
+    if(!cache.partial() && receivedLines.size()>=nextCueCount)nextCueCount*=2;
     io.execute(()->{
       if(generation!=lyricGeneration)return;
-      String direct=attempt==0?NativeLyrics.readOffline(ctx,item):"";
-      String timed=direct.isEmpty() || NativeLyrics.window(LrcParser.parse(direct))?cache.read(ctx):"";
+      String direct=item!=null?NativeLyrics.readOffline(ctx,item):"";
+      if(generation!=lyricGeneration)return;
+      String timed=direct.isEmpty() || NativeLyrics.window(LrcParser.parse(direct))?cache.read(ctx,evidence):"";
       main.post(()->{
         if(owner==null || generation!=lyricGeneration || !NativeLyrics.window(lines))return;
         boolean updated=acceptLyrics(direct,true);
         if(acceptLyrics(timed,true) || updated)publish();
-        if(NativeLyrics.window(lines) && cache.eligible() && attempt<RETRY_MS.length){
-          retryLyrics=()->readLyrics(null,cache,generation,attempt+1);
-          main.postDelayed(retryLyrics,RETRY_MS[attempt]);
+        if(!NativeLyrics.window(lines) || !cache.eligible() || ++lyricSlices>=256)return;
+        if(cache.partial()){
+          retryLyrics=()->readLyrics(null,cache,generation,attempt);
+          main.postDelayed(retryLyrics,48);
+          return;
         }
+        // Exhausted timer retries can still be woken by a late vocal intro.
+        // A cue can advance a lookup only at 2, 4 and 8 lines, never at every line.
+        awaitingCues=nextCueCount<=8;
+        if(!awaitingCues && attempt>=RETRY_MS.length)return;
+        retryLyrics=()->readLyrics(null,cache,generation,attempt+1);
+        if(attempt<RETRY_MS.length)main.postDelayed(retryLyrics,RETRY_MS[attempt]);
+        checkCues();
       });
     });
+  }
+  private void checkCues(){
+    if(!awaitingCues || receivedLines.size()<nextCueCount || retryLyrics==null)return;
+    awaitingCues=false;
+    main.removeCallbacks(retryLyrics);main.post(retryLyrics);
   }
   private Bitmap cachedRow(){
     return screen==null || screen.cockpit==null?null:screen.cockpit.matchedCover(title,artist);
@@ -226,6 +252,7 @@ public final class OemBridge {
         if(receivedLines.firstKey()==now)receivedLines.pollLastEntry();else receivedLines.pollFirstEntry();
       }
       liveTimeline="";
+      checkCues();
     }
   }
   List<String> recentCaptions(){
@@ -478,10 +505,14 @@ public final class OemBridge {
   }
   boolean playCurrentOrRecent(){return playCurrentOrRecent(true);}
   private boolean playCurrentOrRecent(boolean notifyStart){
-    if(playing() || buffering(playbackCode()) || (notifyStart && loading()))return true;
+    if(buffering(playbackCode())){
+      if(load==Load.BUFFER && link!=null && network!=null)network.joinBuffer();
+      return true;
+    }
+    if(playing() || (notifyStart && loading()))return true;
     if(!title.isEmpty() && controls!=null){
       if(notifyStart)beginLoading(Load.START,playSerial);
-      controls.play();return true;
+      playCurrent();return true;
     }
     if(screen!=null && screen.cockpit!=null && screen.cockpit.playFirstVisible()){
       if(notifyStart && link!=null)link.playingSoon();
@@ -568,6 +599,7 @@ public final class OemBridge {
     health.skip(forward,(ok,msg)->{if(!ok && !"播放请求已取消".equals(msg))feedback(msg);});
   }
   void cancelStart(){
+    if(network!=null)network.cancel();
     pendingSelection=0;
     ++playSerial;
     if(load!=Load.BUFFER)cancelLoading();
@@ -633,7 +665,7 @@ public final class OemBridge {
     cancelLoading();
     ++searchSerial;cancelVoice();cancelStart();
     if(screen!=null && screen.cockpit!=null)screen.cockpit.pendingPlay="";
-    if(network!=null)network.cancel();
+    if(network!=null)network.paused();
   }
   public static boolean back(Activity host) {
     Deck d=live==null?null:live.screen;
@@ -754,6 +786,7 @@ public final class OemBridge {
     repeat = controller.getRepeatMode(); shuffle = controller.getShuffleMode();
     updateQueue(controller.getQueue());
     metadata(controller.getMetadata());
+    if(playing())network.state(state);
     if(link!=null){
       syncAutoPlay();
       if(pendingSelection>SystemClock.elapsedRealtime())link.recover(true);
@@ -766,11 +799,27 @@ public final class OemBridge {
     Intent launch=ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
     PendingIntent open=PendingIntent.getActivity(ctx,0,launch,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
     link=new CarMediaLink(ctx,controls,open,text->status=text);
+    link.selectionPlay=this::playCurrent;
     link.sourceLost=()->{if(owner==service){pauseRequested();if(nativeQueue!=null)nativeQueue.cancel();}};
     link.search=this::search;
     link.commands=new CarCommands(this,link)::run;
   }
+  // FN's one-item session alternates between (title, artist) and
+  // (title - artist, current lyric). Do not rotate the vehicle's list ID for a caption.
+  static QueueItem stableRow(QueueItem item,String id,String title,String artist){
+    if(item==null || id.isEmpty() || title.isEmpty() || artist.isEmpty())return item;
+    android.support.v4.media.MediaDescriptionCompat d=item.getDescription();
+    if(!id.equals(d.getMediaId()) || !(title+" - "+artist).equals(Objects.toString(d.getTitle(),"")))return item;
+    return new QueueItem(new android.support.v4.media.MediaDescriptionCompat.Builder()
+        .setMediaId(id).setTitle(title).setSubtitle(artist).setDescription(d.getDescription())
+        .setExtras(d.getExtras()).setIconUri(d.getIconUri()).setIconBitmap(d.getIconBitmap())
+        .setMediaUri(d.getMediaUri()).build(),item.getQueueId());
+  }
   void updateQueue(List<QueueItem> items) {
+    if(nativeQueue!=null && items!=null && items.size()==1){
+      QueueItem row=stableRow(items.get(0),id,title,artist);
+      if(row!=items.get(0))items=Collections.singletonList(row);
+    }
     if(nativeQueue!=null && items!=null && items.size()==1 && sessionQueue.size()==1){
       QueueItem old=sessionQueue.get(0),next=items.get(0);
       if(old!=null && next!=null && old.getQueueId()==next.getQueueId() &&
@@ -869,9 +918,10 @@ public final class OemBridge {
     boolean changed=!id.equals(next) || !title.equals(oldTitle) || m==null
         || (!track.isEmpty() && !lyricTrack.isEmpty() && !track.equals(lyricTrack));
     boolean sourceChanged=!sourceKey.isEmpty() && !sourceKey.equals(lyricArtKey);
+    boolean resetLyrics=changed || (!lyricArtKey.isEmpty() && sourceChanged);
     if(changed || (!track.isEmpty() && !track.equals(lyricTrack)) || sourceChanged){
       cancelLyricsRead();fallbackStarted=false;lyricPayload=Collections.emptyMap();
-      if(changed || (!lyricArtKey.isEmpty() && sourceChanged)){
+      if(resetLyrics){
         receivedLines.clear();liveTimeline="";setLyrics("");resetLive();
       }
       if(changed || !track.isEmpty())lyricTrack=track;
@@ -904,7 +954,7 @@ public final class OemBridge {
     }
     boolean oldHeart=heartSupported,oldLiked=liked;
     String oldTranslation=translated;
-    if(changed)translated="";
+    if(resetLyrics)translated="";
     if(m!=null)for(String keyName:m.keySet()){
       if(!TRANSLATION_FIELD.matcher(keyName).matches())continue;
       String value=field(m,keyName);
@@ -915,7 +965,7 @@ public final class OemBridge {
       }
     }
     if(translated.isEmpty())translations=Collections.emptyList();
-    if(changed || !translated.equals(oldTranslation)){
+    if(resetLyrics || !translated.equals(oldTranslation)){
       vehicleTranslation=timeline(translations);
       if(screen!=null)screen.lastRows=null;
     }
@@ -1113,12 +1163,13 @@ public final class OemBridge {
       if (cmd.matches("暂停(播放)?")) { pausePlayback();return; }
       if (cmd.matches("继续(播放)?|播放")) {
         if(!startPending())beforePlay(this::playCurrentOrRecent);
-        else deferResume(()->{if(!playing())beforePlay(this::playCurrentOrRecent);},ignored->{});
+        else if(!deferResume(()->{if(!playing())beforePlay(this::playCurrentOrRecent);},ignored->{}) && load==Load.BUFFER)playCurrentOrRecent();
         return;
       }
       if (cmd.matches("下一首(歌)?")) { skip(true);return; }
       if (cmd.matches("上一首(歌)?")) { skip(false);return; }
     }
+    if(network!=null)network.cancel();
     RequestMatch req = new RequestMatch(words, fields);
     pending = req;
     main.postDelayed(() -> {
